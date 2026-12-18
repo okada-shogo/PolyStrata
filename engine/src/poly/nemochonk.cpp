@@ -17,7 +17,28 @@
 #include <stdexcept>
 #include <string>
 
+#include <cuda_runtime.h>
+
 namespace strata::poly {
+
+namespace {
+struct NemoTrace {
+    bool on = false;
+    cudaEvent_t ev[24]{};
+    NemoTrace() {
+        const char* v = std::getenv("STRATA_NEMO_TRACE");
+        on = v && v[0] == '1';
+        if (on) for (int i = 0; i < 24; ++i) cudaEventCreate(&ev[i]);
+    }
+    void mark(int i, void* st) { if (on) cudaEventRecord(ev[i], (cudaStream_t) st); }
+    float ms(int a, int b) {
+        float t = 0.f;
+        if (on) cudaEventElapsedTime(&t, ev[a], ev[b]);
+        return t;
+    }
+};
+NemoTrace& ntr() { static NemoTrace t; return t; }
+}  // namespace
 
 size_t Nemochonk::recurrent_floats() const {
     size_t total = 0;
@@ -74,7 +95,8 @@ void Nemochonk::load_geometry() {
     opt_.ram_experts_mib = -1;
     opt_.snap_dtype = SnapDtype::kF32;
     opt_.kv_grow = true;
-    opt_.prompt_batch = std::min(opt_.prompt_batch, 256);
+    opt_.prompt_batch = std::min(opt_.prompt_batch, 4096);   // explicit --prompt-batch is kept; scratch is GPU memory
+    if (!opt_.prompt_batch_explicit) opt_.prompt_batch = std::min(opt_.prompt_batch, 512);   // NemoChonk's prompt scratch + single-up staging fit 8 GB cards at 512
 
     n_layer_ = cfg.n_layer;
     n_embd_ = cfg.n_embd;
@@ -249,8 +271,10 @@ void Nemochonk::alloc_caches() {
     if (at != recurrent_floats()) throw std::logic_error("NemoChonk: recurrent state layout mismatch");
     if (!sel_) sel_ = (int32_t*) dmalloc((size_t) std::max(1, rows_) * (size_t) sel_stride_ * sizeof(int32_t), "scratch");
     if (!sel_n_) sel_n_ = (int32_t*) dmalloc((size_t) std::max(1, rows_) * sizeof(int32_t), "scratch");
-    if (!idx_score_)
-        idx_score_ = (float*) dmalloc((size_t) std::max(1, opt_.max_context) * sizeof(float), "scratch");
+    if (!idx_score_) {
+        idx_ws_cap_ = std::max<size_t>(size_t(4) << 20, (size_t) std::max(1, opt_.max_context));
+        idx_score_ = (float*) dmalloc(idx_ws_cap_ * sizeof(float), "indexer scores");
+    }
 }
 
 void Nemochonk::assign_scratch() {
@@ -280,6 +304,8 @@ void Nemochonk::assign_scratch() {
 
 void Nemochonk::attention_layer(Block& B, int il, int n) {
     (void) il;
+    NemoTrace& T = ntr();
+    T.mark(12, st_);
     lin(B.wq, layer_in_, q_attn_, n);
     lin(B.wk, layer_in_, k_attn_, n);
     lin(B.wv, layer_in_, v_attn_, n);
@@ -289,66 +315,108 @@ void Nemochonk::attention_layer(Block& B, int il, int n) {
     lin(B.idx_proj, layer_in_, idx_w_, n);
     lin(B.idx_k, layer_in_, idx_k_, n);
     layer_norm(idx_k_, fp(B.idx_k_norm_w), fp(B.idx_k_norm_b), idx_k_normed_, idx_dim_, n, norm_eps_, st_);
-
     store_f16(k_attn_, B.k_cache, head_dim_, pos_, n, st_);
     store_f16(v_attn_, B.v_cache, head_dim_, pos_, n, st_);
     store_f16(idx_k_normed_, B.idx_cache, idx_dim_, pos_, n, st_);
+    T.mark(13, st_);
+
     ck(cudaMemsetAsync(sel_n_, 0, (size_t) n * sizeof(int32_t), cs(st_)), "indexer");
     const float wscale = 1.0f / std::sqrt((float) (idx_dim_ * idx_heads_));
-    for (int t = 0; t < n; ++t) {
-        const int64_t p = pos_ + t;
-        if (p + 1 > idx_top_k_)
-            nemochonk_idx_select_row(idx_q_ + (size_t) t * idx_heads_ * idx_dim_, idx_w_ + (size_t) t * idx_heads_,
-                                     B.idx_cache, idx_score_, sel_ + (size_t) t * sel_stride_, sel_n_ + t, p,
-                                     idx_top_k_, idx_dim_, idx_heads_, wscale, st_);
+    const int first = (int) std::max<int64_t>(0, (int64_t) idx_top_k_ - pos_);
+    if (first < n) {
+        const int need = n - first;
+        const int score_stride = (int) (pos_ + n);
+        const size_t cap_rows = idx_ws_cap_ / (size_t) std::max(1, score_stride);
+        const int batch = (int) std::max<size_t>(1, std::min<size_t>((size_t) need, cap_rows));
+        for (int done = 0; done < need; done += batch) {
+            const int m = std::min(batch, need - done);
+            const int row0 = first + done;
+            nemochonk_idx_select_rows(idx_q_ + (size_t) row0 * idx_heads_ * idx_dim_,
+                                      idx_w_ + (size_t) row0 * idx_heads_, B.idx_cache, idx_score_,
+                                      sel_ + (size_t) row0 * sel_stride_, sel_n_ + row0, m, pos_ + row0, idx_top_k_,
+                                      idx_dim_, idx_heads_, wscale, sel_stride_, score_stride, st_);
+        }
     }
+    T.mark(14, st_);
     const float scale = 1.0f / std::sqrt((float) head_dim_);
     nemochonk_attend(q_attn_, B.k_cache, B.v_cache, sel_, sel_n_, sel_stride_, pos_, n, attn_o_, head_dim_, n_head_,
                      scale, st_);
+    T.mark(15, st_);
     lin(B.wo, attn_o_, ao_, n);
+    T.mark(16, st_);
+    if (T.on) {
+        cudaEventSynchronize(T.ev[16]);
+        std::fprintf(stderr, "NEMOTRACE_ATT il=%d n=%d proj=%.2f sel=%.2f attend=%.2f wo=%.2f\n", il, n,
+                     T.ms(12,13), T.ms(13,14), T.ms(14,15), T.ms(15,16));
+    }
 }
 
 void Nemochonk::gdp_layer_run(Block& B, int n) {
+    NemoTrace& T = ntr();
+    T.mark(17, st_);
     lin(B.gwq, layer_in_, gdp_q_, n);
     lin(B.gwk, layer_in_, gdp_k_, n);
     lin(B.gwv, layer_in_, gdp_v_, n);
     lin(B.g_alpha, layer_in_, gdp_alpha_, n);
     lin(B.g_beta, layer_in_, gdp_beta_, n);
     lin(B.gw_gate, layer_in_, gdp_gate_, n);
+    T.mark(18, st_);
     gdp_layer(gdp_q_, gdp_k_, gdp_v_, gdp_alpha_, gdp_beta_, fp(B.g_conv_w), fp(B.g_a), fp(B.g_dt), gdp_gate_,
               fp(B.g_norm), B.conv_state, B.rec_state, gdp_out_, n, ssm_groups_, ssm_r_, rms_eps_, has_decay_min_,
               decay_min_, st_);
+    T.mark(19, st_);
     lin(B.gwo, gdp_out_, ao_, n);
+    T.mark(20, st_);
+    if (T.on) {
+        cudaEventSynchronize(T.ev[20]);
+        std::fprintf(stderr, "NEMOTRACE_GDP n=%d proj=%.2f gdp=%.2f wo=%.2f\n", n,
+                     T.ms(17,18), T.ms(18,19), T.ms(19,20));
+    }
 }
 
 void Nemochonk::layer_head(Layer& L, int il, int n) {
     Block& B = blocks_[(size_t) il];
     const NemochonkLayer& CL = config_.layers[(size_t) il];
+    NemoTrace& T = ntr();
+    T.mark(0, st_);
 
     // routed-stream shortcut is read before the attention write updates the streams
     if (CL.n_ff_exp > 0)
         hc_static_read(r_, fp(B.hc_moe_read), cur_, fp(B.pre_exp_norm), routed_x_, n_embd_, n, hyper_, rms_eps_, st_);
+    T.mark(1, st_);
 
     hc_static_read(r_, fp(B.hc_attn_read), cur_, fp(L.attn_norm), layer_in_, n_embd_, n, hyper_, rms_eps_, st_);
+    T.mark(2, st_);
     if (CL.attention)
         attention_layer(B, il, n);
     else
         gdp_layer_run(B, n);
+    T.mark(3, st_);
     hc_static_write(ao_, fp(B.hc_attn_write), fp(B.hc_attn_mix), r_, n_embd_, n, hyper_, st_);
+    T.mark(4, st_);
 
-    if (!B.has_ffn) return;
-
-    hc_static_read(r_, fp(B.hc_ffn_read), cur_, fp(L.ffn_norm), shared_x_, n_embd_, n, hyper_, rms_eps_, st_);
-    if (B.is_moe) {
-        lin(B.latent_down, routed_x_, xn_, n);
-        kernels::native_quantize_q8_1(xn_, xq_, moe_latent_ * n, 1, st_);
-        dbg("ffn_in", il, shared_x_, n_embd_);
-        moe_router(L, n);
+    if (B.has_ffn) {
+        hc_static_read(r_, fp(B.hc_ffn_read), cur_, fp(L.ffn_norm), shared_x_, n_embd_, n, hyper_, rms_eps_, st_);
+        T.mark(5, st_);
+        if (B.is_moe) {
+            lin(B.latent_down, routed_x_, xn_, n);
+            kernels::native_quantize_q8_1(xn_, xq_, moe_latent_ * n, 1, st_);
+            dbg("ffn_in", il, shared_x_, n_embd_);
+            moe_router(L, n);
+        } else {
+            lin(B.ffn_up, shared_x_, g_, n);
+            relu2_clamp_rows(g_, h_, n_ff_, n, config_.relu_clamp, st_);
+            lin(B.ffn_down, h_, fo_, n);
+            hc_static_write(fo_, fp(B.hc_ffn_write), fp(B.hc_ffn_mix), r_, n_embd_, n, hyper_, st_);
+        }
+        T.mark(6, st_);
     } else {
-        lin(B.ffn_up, shared_x_, g_, n);
-        relu2_clamp_rows(g_, h_, n_ff_, n, config_.relu_clamp, st_);
-        lin(B.ffn_down, h_, fo_, n);
-        hc_static_write(fo_, fp(B.hc_ffn_write), fp(B.hc_ffn_mix), r_, n_embd_, n, hyper_, st_);
+        T.mark(6, st_);
+    }
+    if (T.on) {
+        cudaEventSynchronize(T.ev[6]);
+        std::fprintf(stderr, "NEMOTRACE il=%d n=%d attn=%d moe=%d head_ms: moe_rd=%.2f attn_rd=%.2f core=%.2f attn_wr=%.2f ffn_rd=%.2f ffn=%.2f\n",
+                     il, n, (int) CL.attention, (int) CL.n_ff_exp, T.ms(0,1), T.ms(1,2), T.ms(2,3), T.ms(3,4), T.ms(4,5), T.ms(5,6));
     }
 }
 
@@ -363,10 +431,21 @@ void Nemochonk::moe_shared(const Layer& L, int il, int n) {
 void Nemochonk::layer_tail(Layer& L, int il, int n) {
     Block& B = blocks_[(size_t) il];
     if (!B.is_moe) return;
+    NemoTrace& T = ntr();
+    T.mark(7, st_);
     rms_norm(fo_, fp(B.routed_norm), latent_normed_, moe_latent_, n, rms_eps_, st_);
+    T.mark(8, st_);
     lin(B.latent_up, latent_normed_, fo_, n);
+    T.mark(9, st_);
     axpy(shared_out_, 1.f, fo_, n * n_embd_, true, st_);
+    T.mark(10, st_);
     hc_static_write(fo_, fp(B.hc_ffn_write), fp(B.hc_ffn_mix), r_, n_embd_, n, hyper_, st_);
+    T.mark(11, st_);
+    if (T.on) {
+        cudaEventSynchronize(T.ev[11]);
+        std::fprintf(stderr, "NEMOTRACE il=%d n=%d tail_ms: rms=%.2f up=%.2f axpy=%.2f hc=%.2f\n",
+                     il, n, T.ms(7,8), T.ms(8,9), T.ms(9,10), T.ms(10,11));
+    }
 }
 
 void Nemochonk::router_scores(const Layer& L, int n) { lin(L.gate_inp, routed_x_, rl_, n); }

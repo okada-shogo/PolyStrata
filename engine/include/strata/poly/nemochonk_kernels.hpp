@@ -39,5 +39,15 @@ void nemochonk_attend(const float* q, const uint16_t* k_cache, const uint16_t* v
 void nemochonk_idx_select_row(const float* q_row, const float* w_row, const uint16_t* k_cache, float* score_buf,
                               int32_t* sel_row, int32_t* n_out, int64_t pos_row, int top_k, int dim, int heads,
                               float wscale, void* stream);
+/// Batch indexer selection: one block a query row, all rows in one launch.  q_rows [rows][heads*dim], w_rows
+/// [rows][heads], score_ws [rows][score_stride] scratch; sel_rows [rows][sel_stride], sel_n [rows].
+void nemochonk_idx_select_rows(const float* q_rows, const float* w_rows, const uint16_t* k_cache, float* score_ws,
+                               int32_t* sel_rows, int32_t* sel_n, int rows, int64_t base_pos, int top_k, int dim,
+                               int heads, float wscale, int sel_stride, int score_stride, void* stream);
+
+/// out[t*width + c] += sum_k tok_w[t*used + k] * down[tok_use[t*used + k] * width + c]
+/// (single-up prompt experts: weighted sum of an expert's down projection per token).
+void nemochonk_moe_sum_add(const float* down, const int32_t* tok_use, const float* tok_w, float* out, int tokens,
+                           int used, int width, void* stream);
 
 }  // namespace strata::poly

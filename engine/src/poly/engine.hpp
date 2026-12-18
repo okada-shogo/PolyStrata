@@ -3085,6 +3085,49 @@ protected:
     const Engine* stage_at(int stage) const;
 
 private:
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    // Single-up prompt experts on the card (NemoChonk): a layer's weights are copied to a double-buffered device
+    // slot once per prompt layer and the grouped int8 GEMMs multiply all of the layer's token uses; the CPU path
+    // stays for decode.  The next layer is copied by a loader thread on su_copy_stream_ while the current layer
+    // computes, so the host copy overlaps the prompt's GPU work.
+    struct SuSlot {
+        void* up = nullptr;
+        void* down = nullptr;
+        size_t up_cap = 0, down_cap = 0;
+        int il = -1;
+        bool ready = false;
+        bool waiting_upload = false;
+        bool loading = false;
+        bool ok = false;
+        bool done = true;
+        void* ready_ev = nullptr;
+        void* release_ev = nullptr;
+        std::thread loader;
+    };
+    SuSlot su_slots_[2];
+    void* su_copy_stream_ = nullptr;
+    bool su_buffers_ready_ = false;
+    bool single_up_prompt_gpu(Layer& L, int il, int n);
+    bool su_ensure_buffers();
+    int su_slot_for(int il) const;
+    void su_prefetch_scan(int il);
+    void su_layer_done(int il);
+    void* su_xq_up_ = nullptr;
+    void* su_up_out_ = nullptr;
+    void* su_xq_down_ = nullptr;
+    void* su_down_out_ = nullptr;
+    size_t su_xq_up_cap_ = 0, su_up_out_cap_ = 0, su_xq_down_cap_ = 0, su_down_out_cap_ = 0;
+    int su_chunk_tokens_ = 0, su_chunk_uses_ = 0;
+    void* su_d_bounds_ = nullptr;
+    void* su_d_from_ = nullptr;
+    void* su_d_tok_use_ = nullptr;
+    void* su_d_tok_w_ = nullptr;
+    void* su_h_bounds_ = nullptr;
+    void* su_h_from_ = nullptr;
+    void* su_h_tok_use_ = nullptr;
+    void* su_h_tok_w_ = nullptr;
+    size_t su_meta_cap_ = 0;
+#endif
     void activate_cold_pool(size_t slots, size_t alloc_bytes,
                             const std::vector<PoolClassPlan>* commit_classes = nullptr);
     bool init_unbounded_cold_pool(bool lazy);

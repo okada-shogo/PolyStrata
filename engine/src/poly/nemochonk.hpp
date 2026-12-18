@@ -110,6 +110,7 @@ private:
     int32_t* sel_ = nullptr;
     int32_t* sel_n_ = nullptr;
     float* idx_score_ = nullptr;
+    size_t idx_ws_cap_ = 0;
 };
 
 }  // namespace strata::poly
