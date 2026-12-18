@@ -1,0 +1,43 @@
+// include/strata/poly/nemochonk_kernels.hpp - the NemoChonk-specific kernels (static hyper-connections,
+// relu^2 clamped activations, the gated delta-product recurrence, DSA attention and its lightning indexer).
+#pragma once
+
+#include <cstdint>
+
+namespace strata::poly {
+
+/// out[i] = (relu(clamp * tanh(x[i] / clamp)))^2 per row of n values (clamp <= 0: plain relu^2).
+void relu2_clamp_rows(const float* x, float* out, int n, int rows, float clamp, void* stream);
+
+/// Static hyper-connection read: tmp = sum_s w[s] * r[token][s], then out = rms_norm(tmp, norm, eps).
+/// r is rows tokens of hc streams of n_embd values; w is hc values; norm n_embd values (may be null).
+void hc_static_read(const float* r, const float* w, float* tmp, const float* norm, float* out, int n_embd, int rows,
+                    int hc, float eps, void* stream);
+
+/// Static hyper-connection write, in place on r: r[dst] = sum_src mix[src + hc*dst] * r[src] + write[dst] * update.
+void hc_static_write(const float* update, const float* write_w, const float* mix, float* r, int n_embd, int rows,
+                     int hc, void* stream);
+
+/// The gated delta-product recurrence layer on n rows.  q/k/v are the projections (q h*d, k r*h*d in update-major
+/// [update][head][dim], v r*h*v in update-major order); alpha (h a row), beta (r*h a row, update-major), conv_w
+/// (4 per channel), a and dt_b (h) and gate_proj (h*v a row) are the layer's weights or projections; conv_state is
+/// 3 floats per channel (oldest first); rec_state is h*v*d floats, column-major in 64 columns per head.  out is
+/// rows of h*v values (head-major), gated and RMS-normed with ssm_norm.  d must be 128 and v 64.
+void gdp_layer(const float* q_proj, const float* k_proj, const float* v_proj, const float* alpha,
+               const float* beta, const float* conv_w, const float* a, const float* dt_b, const float* gate_proj,
+               const float* ssm_norm, float* conv_state, float* rec_state, float* out, int rows, int heads,
+               int updates, float rms_eps, bool has_decay_min, float decay_min, void* stream);
+
+/// Causal DSA attention: q [rows][n_head*dim] fp32, k_cache/v_cache fp16 [context][dim] (one KV head),
+/// sel/sel_n optional top-k key lists per query (sel_n[t] == 0: all keys 0..pos+t); out [rows][n_head*dim].
+void nemochonk_attend(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, const int32_t* sel,
+                      const int32_t* sel_n, int sel_stride, int64_t pos, int rows, float* out, int dim, int n_head,
+                      float scale, void* stream);
+
+/// One query row of the lightning indexer: score all causal keys 0..pos_row, select the top_k highest into sel_row,
+/// and write top_k to *n_out.  q_row [heads*dim], w_row [heads] (raw projection, scaled here by wscale = 1/sqrt(dim*heads)).
+void nemochonk_idx_select_row(const float* q_row, const float* w_row, const uint16_t* k_cache, float* score_buf,
+                              int32_t* sel_row, int32_t* n_out, int64_t pos_row, int top_k, int dim, int heads,
+                              float wscale, void* stream);
+
+}  // namespace strata::poly

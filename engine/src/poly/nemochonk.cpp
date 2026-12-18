@@ -1,25 +1,39 @@
-// engine/src/poly/nemochonk.cpp - the NemoChonk scaffolding: metadata/tensor validation and explicit refusal.
+// engine/src/poly/nemochonk.cpp - NemoChonk's forward pass.
 //
-// Reference: llama.cpp PR #35028 (branch xsn/nemochonk, src/models/nemochonk.cpp and conversion/nemochonk.py).
-// The GGUF facts this validates (IQ2_M NemoChonk-Nano-95B-A7B-Preview): 40 layers = 8 DSA attention + 32 gated
-// delta-product recurrent, 28 latent-MoE + 4 dense + 8 FFN-less, 512 experts top-10, latent width 768, 3 residual
-// streams, 262144-token tekken-num3 vocabulary.  The compute kernels are the next phase; see the plan file.
+// Reference: llama.cpp PR #35028 (branch xsn/nemochonk, src/models/nemochonk.cpp, src/models/delta-net-base.cpp,
+// ggml gated_delta_net and lightning_indexer).  See strata/poly/nemochonk_model.hpp for the validated header.
 #include "nemochonk.hpp"
 
+#include "gguf_types.hpp"
 #include "runtime.hpp"
 
+#include "strata/kernels/native_mmvq.hpp"
+#include "strata/quant/types.hpp"
+
 #include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 
 namespace strata::poly {
 
-[[noreturn]] void Nemochonk::unimplemented(const char* what) const {
-    throw std::logic_error(std::string("NemoChonk: ") + what + " is not implemented yet");
+size_t Nemochonk::recurrent_floats() const {
+    size_t total = 0;
+    for (const NemochonkLayer& L : config_.layers) {
+        if (L.attention) continue;
+        total += (size_t) config_.ssm_channels() * 3u;
+        total += (size_t) config_.ssm_groups * 64u * 128u;
+    }
+    return total;
 }
 
-// Called by Engine::open() -> load_layers() before any weight is uploaded.  Validates the whole header (metadata and
-// tensor inventory) with the shared header-only parser, then refuses: there is no forward pass yet.
+void Nemochonk::begin_pass() {
+    blocks_.assign((size_t) config_.n_layer, Block{});
+    hc_head_read_ = Dev{};
+}
+
 void Nemochonk::load_geometry() {
     NemochonkConfig cfg;
     const std::string err = nemochonk_parse(
@@ -28,7 +42,40 @@ void Nemochonk::load_geometry() {
     if (!err.empty()) throw std::runtime_error("NemoChonk: " + err);
     config_ = cfg;
 
-    // Keep the shared geometry fields consistent for diagnostics and for the compute path when it lands.
+    if (cfg.head_dim % 32 != 0 || cfg.head_dim > 256 || cfg.n_head % 2 != 0)
+        throw std::runtime_error("NemoChonk: attention head geometry is not supported (head_dim must be a multiple "
+                                 "of 32 up to 256, head_count even)");
+    if (cfg.idx_dim != 128 || cfg.idx_heads <= 0 || cfg.idx_heads > 4)
+        throw std::runtime_error("NemoChonk: indexer geometry is not supported (dim 128, at most 4 heads)");
+    if (cfg.ssm_state != 128 || cfg.ssm_householder != 3 || cfg.ssm_inner / cfg.ssm_groups != 64)
+        throw std::runtime_error("NemoChonk: GDP geometry is not supported (state 128, 3 updates, 64 values a group)");
+    if (cfg.moe_latent % 32 != 0 || cfg.n_ff_exp % 32 != 0 || cfg.n_expert > 1024 || cfg.n_used > 32)
+        throw std::runtime_error("NemoChonk: latent MoE geometry is not supported");
+    if (opt_.kv_format != KvFmt::kAuto && opt_.kv_format != KvFmt::kFp16)
+        throw std::runtime_error("NemoChonk supports fp16 KV caches only (use --kv fp16 or leave --kv at its default)");
+    if (opt_.batch > 0) throw std::runtime_error("NemoChonk does not support --batch / parallel sequences yet");
+    if (!opt_.layer_split.empty())
+        throw std::runtime_error("NemoChonk does not support --layer-split yet");
+    if (!opt_.draft_model.empty() || !opt_.dmtp_dir.empty())
+        throw std::runtime_error("NemoChonk MTP / external draft models are not supported yet");
+
+    // Normalise the options this implementation runs on.  Unsupported paths stay unreachable.
+    opt_.kv_format = KvFmt::kFp16;
+    opt_.kv_resident = 0;
+    opt_.kv_block_cache = 0;
+    opt_.basinkv = false;
+    opt_.window = 1;
+    opt_.draft = false;
+    opt_.defer_rank = -1;
+    opt_.cold_lut = false;
+    opt_.cold_q2_lut = false;
+    opt_.prefill_cache_bias = 0.f;
+    opt_.prefill_prefetch = false;
+    opt_.ram_experts_mib = -1;
+    opt_.snap_dtype = SnapDtype::kF32;
+    opt_.kv_grow = true;
+    opt_.prompt_batch = std::min(opt_.prompt_batch, 256);
+
     n_layer_ = cfg.n_layer;
     n_embd_ = cfg.n_embd;
     n_vocab_ = cfg.n_vocab;
@@ -38,75 +85,385 @@ void Nemochonk::load_geometry() {
     n_ff_exp_ = cfg.n_ff_exp;
     n_ff_shexp_ = cfg.n_ff_exp;
     n_ff_ = cfg.n_ff_dense;
+    clamp_exp_.assign((size_t) cfg.n_layer, cfg.relu_clamp);
+    clamp_shexp_.assign((size_t) cfg.n_layer, cfg.relu_clamp);
 
-    throw std::runtime_error(
-        "NemoChonk (architecture 'nemochonk') is recognised and its header validated (" +
-        std::to_string(cfg.n_layer) + " layers: " + std::to_string(cfg.n_attention) + " sparse-attention, " +
-        std::to_string(cfg.n_recurrent) + " recurrent; " + std::to_string(cfg.n_moe) + " MoE, " +
-        std::to_string(cfg.n_dense) + " dense, " + std::to_string(cfg.n_no_ffn) + " without FFN; " +
-        std::to_string(cfg.n_expert) + " experts, " + std::to_string(cfg.n_used) + " used; " +
-        std::to_string(cfg.n_tensors_checked) + " tensors), but the strata-poly compute path for this architecture "
-        "is not implemented yet: no model weights were loaded and no tokens can be generated");
-}
-
-size_t Nemochonk::card_row_bytes() const { return 0; }
-
-void Nemochonk::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
-    (void) first, (void) n, (void) dst;
-    unimplemented("save_card_rows");
-}
-
-void Nemochonk::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) {
-    (void) src, (void) from, (void) count, (void) first, (void) n;
-    unimplemented("load_card_rows");
+    hyper_ = cfg.hyper_count;
+    n_head_ = cfg.n_head;
+    head_dim_ = cfg.head_dim;
+    q_dim_ = cfg.n_head * cfg.head_dim;
+    idx_heads_ = cfg.idx_heads;
+    idx_dim_ = cfg.idx_dim;
+    idx_top_k_ = cfg.idx_top_k;
+    ssm_groups_ = cfg.ssm_groups;
+    ssm_state_ = cfg.ssm_state;
+    ssm_inner_ = cfg.ssm_inner;
+    ssm_v_ = cfg.ssm_inner / cfg.ssm_groups;
+    ssm_r_ = cfg.ssm_householder;
+    ssm_channels_ = cfg.ssm_channels();
+    q_width_ = cfg.ssm_state * cfg.ssm_groups;
+    moe_latent_ = cfg.moe_latent;
+    has_decay_min_ = cfg.has_ssm_decay_min;
+    decay_min_ = cfg.ssm_decay_min;
+    norm_eps_ = cfg.norm_eps;
+    sel_stride_ = idx_top_k_;
 }
 
 void Nemochonk::load_layer(int il) {
-    (void) il;
-    unimplemented("load_layer");
+    Layer& L = layers_[(size_t) il];
+    Block& B = blocks_[(size_t) il];
+    const NemochonkLayer& CL = config_.layers[(size_t) il];
+    auto f32 = [&](const char* n, int64_t a, int64_t b = 1) { return upload(tensor(il, n), blk(il, n), a, b, kF32); };
+    auto mat = [&](const char* n, int64_t a, int64_t b) { return upload(tensor(il, n), blk(il, n), a, b, kAnyMat); };
+
+    L.fixed = false;
+    L.moe = false;
+    L.mmq = false;
+    B.attention = CL.attention;
+    B.has_ffn = CL.n_ff_dense > 0 || CL.n_ff_exp > 0;
+    B.is_moe = CL.n_ff_exp > 0;
+
+    L.attn_norm = f32("attn_norm.weight", n_embd_);
+    B.hc_attn_read = f32("hc_attn_read.weight", hyper_);
+    B.hc_attn_write = f32("hc_attn_write.weight", hyper_);
+    B.hc_attn_mix = f32("hc_attn_mix.weight", hyper_, hyper_);
+
+    if (CL.attention) {
+        B.wq = mat("attn_q.weight", n_embd_, q_dim_);
+        B.wk = mat("attn_k.weight", n_embd_, head_dim_);
+        B.wv = mat("attn_v.weight", n_embd_, head_dim_);
+        B.wo = mat("attn_output.weight", q_dim_, n_embd_);
+        B.idx_q_norm_w = f32("indexer.q_norm.weight", n_embd_);
+        B.idx_q_norm_b = f32("indexer.q_norm.bias", n_embd_);
+        B.idx_k_norm_w = f32("indexer.k_norm.weight", idx_dim_);
+        B.idx_k_norm_b = f32("indexer.k_norm.bias", idx_dim_);
+        B.idx_q_b = mat("indexer.attn_q_b.weight", n_embd_, (int64_t) idx_dim_ * idx_heads_);
+        B.idx_k = mat("indexer.attn_k.weight", n_embd_, idx_dim_);
+        B.idx_proj = mat("indexer.proj.weight", n_embd_, idx_heads_);
+    } else {
+        B.gwq = mat("attn_q.weight", n_embd_, q_width_);
+        B.gwk = mat("attn_k.weight", n_embd_, (int64_t) q_width_ * ssm_r_);
+        B.gwv = mat("attn_v.weight", n_embd_, (int64_t) ssm_inner_ * ssm_r_);
+        B.gwo = mat("attn_output.weight", ssm_inner_, n_embd_);
+        B.gw_gate = mat("attn_gate.weight", n_embd_, ssm_inner_);
+        B.g_conv_w = f32("ssm_conv1d.weight", 4, ssm_channels_);
+        B.g_alpha = mat("ssm_alpha.weight", n_embd_, ssm_groups_);
+        B.g_beta = mat("ssm_beta.weight", n_embd_, (int64_t) ssm_groups_ * ssm_r_);
+        B.g_a = f32("ssm_a.weight", ssm_groups_);
+        B.g_dt = f32("ssm_dt.bias", ssm_groups_);
+        B.g_norm = f32("ssm_norm.weight", ssm_inner_);
+    }
+
+    if (B.has_ffn) {
+        L.ffn_norm = f32("ffn_norm.weight", n_embd_);
+        B.hc_ffn_read = f32("hc_ffn_read.weight", hyper_);
+        B.hc_ffn_write = f32("hc_ffn_write.weight", hyper_);
+        B.hc_ffn_mix = f32("hc_ffn_mix.weight", hyper_, hyper_);
+        if (CL.n_ff_dense > 0) {
+            B.ffn_up = mat("ffn_up.weight", n_embd_, CL.n_ff_dense);
+            B.ffn_down = mat("ffn_down.weight", CL.n_ff_dense, n_embd_);
+        } else {
+            B.is_moe = true;
+            B.hc_moe_read = f32("hc_moe_read.weight", hyper_);
+            B.pre_exp_norm = f32("ffn_pre_exp_norm.weight", n_embd_);
+            B.gate_inp = mat("ffn_gate_inp.weight", n_embd_, n_expert_);
+            const TensorInfo* bt = tensor(il, "exp_probs_b.bias");
+            if (!bt || bt->type != kTypeF32 || (int64_t) bt->elements() != n_expert_)
+                throw std::runtime_error(blk(il, "exp_probs_b.bias") + " is not F32 [" + std::to_string(n_expert_) + "]");
+            B.probs_b.resize((size_t) n_expert_);
+            std::memcpy(B.probs_b.data(), home(*bt).data(*bt), (size_t) n_expert_ * sizeof(float));
+            B.latent_down = mat("ffn_latent_down.weight", n_embd_, moe_latent_);
+            B.latent_up = mat("ffn_latent_up.weight", moe_latent_, n_embd_);
+            B.routed_norm = f32("ffn_routed_norm.weight", moe_latent_);
+
+            L.moe = true;
+            L.single_up = true;
+            L.moe_in = moe_latent_;
+            L.moe_out = moe_latent_;
+            L.relu_clamp = config_.relu_clamp;
+            L.gate_inp = B.gate_inp;
+            L.sh_gate = Dev{};
+            L.sh_up = mat("ffn_up_shexp.weight", n_embd_, n_ff_shexp_);
+            L.sh_down = mat("ffn_down_shexp.weight", n_ff_shexp_, n_embd_);
+
+            const TensorInfo* tu = tensor(il, "ffn_up_exps.weight");
+            const TensorInfo* td = tensor(il, "ffn_down_exps.weight");
+            if (!tu || !td) throw std::runtime_error(blk(il, "ffn_*_exps.weight") + " is missing");
+            const Shards& su = home(*tu);
+            const Shards& sd = home(*td);
+            if (su.payload(*tu) % (size_t) n_expert_ || sd.payload(*td) % (size_t) n_expert_)
+                throw std::runtime_error(blk(il, "ffn_*_exps.weight") + ": an expert's bytes are not whole");
+            L.gu_type = tu->type;
+            L.u_type = tu->type;
+            L.d_type = td->type;
+            L.exp_gate = su.data(*tu);
+            L.exp_up = L.exp_gate;
+            L.exp_down = sd.data(*td);
+            L.gu_stride = L.gu_bytes = su.payload(*tu) / (size_t) n_expert_;
+            L.u_stride = L.gu_stride;
+            L.u_bytes = 0;
+            L.d_bytes = sd.payload(*td) / (size_t) n_expert_;
+            L.gu_step = L.gu2();
+            {
+                const size_t unit = std::lcm(std::lcm(type_block_bytes(L.gu_type), type_block_bytes(L.u_type)),
+                                             size_t(16));
+                L.gu_step = (L.gu_step + unit - 1) / unit * unit;
+            }
+            std::string cerr;
+            if (!cpu_expert_types_ok((int) L.gu_type, (int) L.d_type, moe_latent_, n_ff_exp_, cerr))
+                throw std::runtime_error(blk(il, "ffn_*_exps.weight: ") + cerr);
+            L.slot.assign((size_t) n_expert_, nullptr);
+            ++n_moe_;
+        }
+    }
+
+    if (il == config_.n_layer - 1) {
+        const TensorInfo* hh = gg_->find("hc_head_read.weight");
+        hc_head_read_ = upload(hh, "hc_head_read.weight", hyper_, 1, kF32);
+    }
 }
-
-size_t Nemochonk::recurrent_floats() const {
-    return config_.recurrent_state_floats > 0 ? (size_t) config_.recurrent_state_floats : 0;
-}
-
-void Nemochonk::alloc_caches() { unimplemented("alloc_caches"); }
-
-void Nemochonk::assign_scratch() { unimplemented("assign_scratch"); }
 
 int Nemochonk::widest() const {
-    const int q_dim = config_.head_dim * config_.n_head;
-    return std::max({config_.n_embd, config_.n_ff_dense, config_.n_ff_exp, q_dim, config_.moe_latent});
+    return std::max({n_embd_, n_ff_, n_ff_exp_, n_ff_shexp_, q_dim_, q_width_, ssm_inner_, moe_latent_, 256});
+}
+
+void Nemochonk::alloc_caches() {
+    float* st = state_;
+    size_t at = 0;
+    for (int il = 0; il < config_.n_layer; ++il) {
+        Block& B = blocks_[(size_t) il];
+        const NemochonkLayer& CL = config_.layers[(size_t) il];
+        if (!CL.attention) {
+            const size_t conv = (size_t) ssm_channels_ * 3u;
+            const size_t rec = (size_t) ssm_groups_ * 64u * 128u;
+            B.conv_state = st + at;
+            at += conv;
+            B.rec_state = st + at;
+            at += rec;
+        } else {
+            B.k_cache = (uint16_t*) kv_alloc((size_t) head_dim_ * sizeof(uint16_t), 1);
+            B.v_cache = (uint16_t*) kv_alloc((size_t) head_dim_ * sizeof(uint16_t), 1);
+            B.idx_cache = (uint16_t*) kv_alloc((size_t) idx_dim_ * sizeof(uint16_t), 1);
+        }
+    }
+    if (at != recurrent_floats()) throw std::logic_error("NemoChonk: recurrent state layout mismatch");
+    if (!sel_) sel_ = (int32_t*) dmalloc((size_t) std::max(1, rows_) * (size_t) sel_stride_ * sizeof(int32_t), "scratch");
+    if (!sel_n_) sel_n_ = (int32_t*) dmalloc((size_t) std::max(1, rows_) * sizeof(int32_t), "scratch");
+    if (!idx_score_)
+        idx_score_ = (float*) dmalloc((size_t) std::max(1, opt_.max_context) * sizeof(float), "scratch");
+}
+
+void Nemochonk::assign_scratch() {
+    const size_t n = (size_t) rows_;
+    shared_x_ = fbuf(n * n_embd_);
+    shared_out_ = fbuf(n * n_embd_);
+    routed_x_ = fbuf(n * n_embd_);
+    layer_in_ = fbuf(n * n_embd_);
+    tmp_x_ = fbuf(n * n_embd_);
+    q_attn_ = fbuf(n * q_dim_);
+    k_attn_ = fbuf(n * head_dim_);
+    v_attn_ = fbuf(n * head_dim_);
+    attn_o_ = fbuf(n * q_dim_);
+    idx_q_ = fbuf(n * idx_heads_ * idx_dim_);
+    idx_w_ = fbuf(n * idx_heads_);
+    idx_k_ = fbuf(n * idx_dim_);
+    idx_k_normed_ = fbuf(n * idx_dim_);
+    gdp_q_ = fbuf(n * q_width_);
+    gdp_k_ = fbuf(n * q_width_ * ssm_r_);
+    gdp_v_ = fbuf(n * ssm_inner_ * ssm_r_);
+    gdp_alpha_ = fbuf(n * ssm_groups_);
+    gdp_beta_ = fbuf(n * ssm_groups_ * ssm_r_);
+    gdp_gate_ = fbuf(n * ssm_inner_);
+    gdp_out_ = fbuf(n * ssm_inner_);
+    latent_normed_ = fbuf(n * moe_latent_);
+}
+
+void Nemochonk::attention_layer(Block& B, int il, int n) {
+    (void) il;
+    lin(B.wq, layer_in_, q_attn_, n);
+    lin(B.wk, layer_in_, k_attn_, n);
+    lin(B.wv, layer_in_, v_attn_, n);
+
+    layer_norm(layer_in_, fp(B.idx_q_norm_w), fp(B.idx_q_norm_b), tmp_x_, n_embd_, n, norm_eps_, st_);
+    lin(B.idx_q_b, tmp_x_, idx_q_, n);
+    lin(B.idx_proj, layer_in_, idx_w_, n);
+    lin(B.idx_k, layer_in_, idx_k_, n);
+    layer_norm(idx_k_, fp(B.idx_k_norm_w), fp(B.idx_k_norm_b), idx_k_normed_, idx_dim_, n, norm_eps_, st_);
+
+    store_f16(k_attn_, B.k_cache, head_dim_, pos_, n, st_);
+    store_f16(v_attn_, B.v_cache, head_dim_, pos_, n, st_);
+    store_f16(idx_k_normed_, B.idx_cache, idx_dim_, pos_, n, st_);
+    ck(cudaMemsetAsync(sel_n_, 0, (size_t) n * sizeof(int32_t), cs(st_)), "indexer");
+    const float wscale = 1.0f / std::sqrt((float) (idx_dim_ * idx_heads_));
+    for (int t = 0; t < n; ++t) {
+        const int64_t p = pos_ + t;
+        if (p + 1 > idx_top_k_)
+            nemochonk_idx_select_row(idx_q_ + (size_t) t * idx_heads_ * idx_dim_, idx_w_ + (size_t) t * idx_heads_,
+                                     B.idx_cache, idx_score_, sel_ + (size_t) t * sel_stride_, sel_n_ + t, p,
+                                     idx_top_k_, idx_dim_, idx_heads_, wscale, st_);
+    }
+    const float scale = 1.0f / std::sqrt((float) head_dim_);
+    nemochonk_attend(q_attn_, B.k_cache, B.v_cache, sel_, sel_n_, sel_stride_, pos_, n, attn_o_, head_dim_, n_head_,
+                     scale, st_);
+    lin(B.wo, attn_o_, ao_, n);
+}
+
+void Nemochonk::gdp_layer_run(Block& B, int n) {
+    lin(B.gwq, layer_in_, gdp_q_, n);
+    lin(B.gwk, layer_in_, gdp_k_, n);
+    lin(B.gwv, layer_in_, gdp_v_, n);
+    lin(B.g_alpha, layer_in_, gdp_alpha_, n);
+    lin(B.g_beta, layer_in_, gdp_beta_, n);
+    lin(B.gw_gate, layer_in_, gdp_gate_, n);
+    gdp_layer(gdp_q_, gdp_k_, gdp_v_, gdp_alpha_, gdp_beta_, fp(B.g_conv_w), fp(B.g_a), fp(B.g_dt), gdp_gate_,
+              fp(B.g_norm), B.conv_state, B.rec_state, gdp_out_, n, ssm_groups_, ssm_r_, rms_eps_, has_decay_min_,
+              decay_min_, st_);
+    lin(B.gwo, gdp_out_, ao_, n);
 }
 
 void Nemochonk::layer_head(Layer& L, int il, int n) {
-    (void) L, (void) il, (void) n;
-    unimplemented("layer_head");
-}
+    Block& B = blocks_[(size_t) il];
+    const NemochonkLayer& CL = config_.layers[(size_t) il];
 
-void Nemochonk::layer_tail(Layer& L, int il, int n) {
-    (void) L, (void) il, (void) n;
-    unimplemented("layer_tail");
-}
+    // routed-stream shortcut is read before the attention write updates the streams
+    if (CL.n_ff_exp > 0)
+        hc_static_read(r_, fp(B.hc_moe_read), cur_, fp(B.pre_exp_norm), routed_x_, n_embd_, n, hyper_, rms_eps_, st_);
 
-void Nemochonk::output_rows(int first, int rows, float* h) {
-    (void) first, (void) rows, (void) h;
-    unimplemented("output_rows");
-}
+    hc_static_read(r_, fp(B.hc_attn_read), cur_, fp(L.attn_norm), layer_in_, n_embd_, n, hyper_, rms_eps_, st_);
+    if (CL.attention)
+        attention_layer(B, il, n);
+    else
+        gdp_layer_run(B, n);
+    hc_static_write(ao_, fp(B.hc_attn_write), fp(B.hc_attn_mix), r_, n_embd_, n, hyper_, st_);
 
-void Nemochonk::route(int il, const float* logits, int32_t token, int* ids, float* w, float* tmp) const {
-    (void) il, (void) logits, (void) token, (void) ids, (void) w, (void) tmp;
-    unimplemented("route");
+    if (!B.has_ffn) return;
+
+    hc_static_read(r_, fp(B.hc_ffn_read), cur_, fp(L.ffn_norm), shared_x_, n_embd_, n, hyper_, rms_eps_, st_);
+    if (B.is_moe) {
+        lin(B.latent_down, routed_x_, xn_, n);
+        kernels::native_quantize_q8_1(xn_, xq_, moe_latent_ * n, 1, st_);
+        dbg("ffn_in", il, shared_x_, n_embd_);
+        moe_router(L, n);
+    } else {
+        lin(B.ffn_up, shared_x_, g_, n);
+        relu2_clamp_rows(g_, h_, n_ff_, n, config_.relu_clamp, st_);
+        lin(B.ffn_down, h_, fo_, n);
+        hc_static_write(fo_, fp(B.hc_ffn_write), fp(B.hc_ffn_mix), r_, n_embd_, n, hyper_, st_);
+    }
 }
 
 void Nemochonk::moe_shared(const Layer& L, int il, int n) {
-    (void) L, (void) il, (void) n;
-    unimplemented("moe_shared");
+    (void) il;
+    ck(cudaMemsetAsync(fo_, 0, (size_t) n * moe_latent_ * sizeof(float), cs(st_)), "moe sum");
+    lin(L.sh_up, shared_x_, g_, n);
+    relu2_clamp_rows(g_, h_, n_ff_shexp_, n, config_.relu_clamp, st_);
+    lin(L.sh_down, h_, shared_out_, n);
 }
 
-void Nemochonk::save_layer(int il, int64_t pos, uint8_t* dst) {
-    (void) il, (void) pos, (void) dst;
-    unimplemented("save_layer");
+void Nemochonk::layer_tail(Layer& L, int il, int n) {
+    Block& B = blocks_[(size_t) il];
+    if (!B.is_moe) return;
+    rms_norm(fo_, fp(B.routed_norm), latent_normed_, moe_latent_, n, rms_eps_, st_);
+    lin(B.latent_up, latent_normed_, fo_, n);
+    axpy(shared_out_, 1.f, fo_, n * n_embd_, true, st_);
+    hc_static_write(fo_, fp(B.hc_ffn_write), fp(B.hc_ffn_mix), r_, n_embd_, n, hyper_, st_);
+}
+
+void Nemochonk::router_scores(const Layer& L, int n) { lin(L.gate_inp, routed_x_, rl_, n); }
+
+void Nemochonk::route(int il, const float* logits, int32_t, int* ids, float* w, float* tmp) const {
+    const Block& B = blocks_[(size_t) il];
+    float* probs = tmp;
+    float* pick = tmp + n_expert_;
+    float sum = 0.f;
+    for (int e = 0; e < n_expert_; ++e) {
+        const float p = 1.f / (1.f + std::exp(-logits[e]));
+        probs[e] = p;
+        pick[e] = (config_.router_bias_on_logits ? logits[e] : p) + B.probs_b[(size_t) e];
+    }
+    for (int k = 0; k < n_used_; ++k) {
+        int best = 0;
+        for (int e = 1; e < n_expert_; ++e)
+            if (pick[e] > pick[best]) best = e;
+        pick[best] = -INFINITY;
+        ids[k] = best;
+        w[k] = probs[best];
+        sum += w[k];
+    }
+    const float denom = std::max(sum, 6.103515625e-5f);
+    for (int k = 0; k < n_used_; ++k) w[k] = w[k] / denom * config_.expert_weights_scale;
+}
+
+void Nemochonk::output_rows(int first, int rows, float* h) {
+    hc_static_read(r_ + (size_t) first * hyper_ * n_embd_, fp(hc_head_read_), cur_, fp(out_norm_), h, n_embd_, rows,
+                   hyper_, rms_eps_, st_);
+}
+
+void Nemochonk::save_layer(int il, int64_t, uint8_t* dst) {
+    const Block& B = blocks_[(size_t) il];
+    if (!B.conv_state) return;
+    const size_t floats = (size_t) ssm_channels_ * 3u + (size_t) ssm_groups_ * 64u * 128u;
+    const ptrdiff_t off = B.conv_state - state_;
+    if (off < 0 || (size_t) off + floats > state_n_)
+        throw std::logic_error("NemoChonk: save_layer state offset out of range");
+    ck(cudaMemcpyAsync(dst + (size_t) off * sizeof(float), B.conv_state, floats * sizeof(float),
+                       cudaMemcpyDeviceToHost, cs(st_)),
+       "save state");
+}
+
+size_t Nemochonk::card_row_bytes() const {
+    const size_t per_layer = 2u * (size_t) head_dim_ * sizeof(uint16_t) + (size_t) idx_dim_ * sizeof(uint16_t);
+    return (size_t) config_.n_attention * per_layer;
+}
+
+void Nemochonk::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
+    if (first < 0 || n < 0 || first + n > opt_.max_context)
+        throw std::logic_error("save_rows: the rows are outside the context");
+    ck(cudaStreamSynchronize(cs(st_)), "save rows");
+    const size_t kb = (size_t) n * head_dim_ * sizeof(uint16_t);
+    const size_t vb = kb;
+    const size_t ib = (size_t) n * idx_dim_ * sizeof(uint16_t);
+    for (int il = 0; il < config_.n_layer; ++il) {
+        if (!config_.layers[(size_t) il].attention) continue;
+        const Block& B = blocks_[(size_t) il];
+        if (n > 0) {
+            ck(cudaMemcpy(dst, B.k_cache + (size_t) first * head_dim_, kb, cudaMemcpyDeviceToHost), "save rows");
+            dst += kb;
+            ck(cudaMemcpy(dst, B.v_cache + (size_t) first * head_dim_, vb, cudaMemcpyDeviceToHost), "save rows");
+            dst += vb;
+            ck(cudaMemcpy(dst, B.idx_cache + (size_t) first * idx_dim_, ib, cudaMemcpyDeviceToHost), "save rows");
+            dst += ib;
+        } else {
+            dst += kb + vb + ib;
+        }
+    }
+}
+
+void Nemochonk::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) {
+    if (from < 0 || first < from || n < 0 || first + n > from + count || first + n > opt_.max_context)
+        throw std::logic_error("load_rows: the rows are outside what was saved");
+    cover(first + n);
+    ck(cudaStreamSynchronize(cs(st_)), "load rows");
+    const size_t kb = (size_t) n * head_dim_ * sizeof(uint16_t);
+    const size_t vb = kb;
+    const size_t ib = (size_t) n * idx_dim_ * sizeof(uint16_t);
+    const size_t skip_k = (size_t) (first - from) * head_dim_ * sizeof(uint16_t);
+    const size_t skip_i = (size_t) (first - from) * idx_dim_ * sizeof(uint16_t);
+    for (int il = 0; il < config_.n_layer; ++il) {
+        if (!config_.layers[(size_t) il].attention) continue;
+        const Block& B = blocks_[(size_t) il];
+        if (n > 0) {
+            ck(cudaMemcpy(B.k_cache + (size_t) first * head_dim_, src + skip_k, kb, cudaMemcpyHostToDevice), "load rows");
+            src += (size_t) count * head_dim_ * sizeof(uint16_t);
+            ck(cudaMemcpy(B.v_cache + (size_t) first * head_dim_, src + skip_k, vb, cudaMemcpyHostToDevice), "load rows");
+            src += (size_t) count * head_dim_ * sizeof(uint16_t);
+            ck(cudaMemcpy(B.idx_cache + (size_t) first * idx_dim_, src + skip_i, ib, cudaMemcpyHostToDevice),
+               "load rows");
+            src += (size_t) count * idx_dim_ * sizeof(uint16_t);
+        } else {
+            src += 2 * (size_t) count * head_dim_ * sizeof(uint16_t) + (size_t) count * idx_dim_ * sizeof(uint16_t);
+        }
+    }
 }
 
 }  // namespace strata::poly

@@ -343,6 +343,14 @@ struct Layer {
     bool mmq = false;     ///< the card has MMQ tiles for its routed experts' types (Engine::batched())
     bool fixed = false;   ///< one token's launches can be recorded and replayed for the next ones (eval()): they
                           ///< are the same for every token, or read the position on the card (Engine::at_)
+    // Routed experts with their own input/output widths: 0 means n_embd_.  NemoChonk's latent MoE has 768-wide
+    // experts in and out, and a single up matrix followed by relu^2 (clamped) instead of gate and up.
+    int moe_in = 0;
+    int moe_out = 0;
+    bool single_up = false;
+    float relu_clamp = 16.f;
+    int exp_in_width(int n_embd) const { return moe_in > 0 ? moe_in : n_embd; }
+    int exp_out_width(int n_embd) const { return moe_out > 0 ? moe_out : n_embd; }
     Dev attn_norm, ffn_norm;   ///< the norms ahead of the attention and of the FFN
     // MoE
     Dev gate_inp, sh_gate, sh_up, sh_down;
@@ -411,7 +419,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 37;
+constexpr uint32_t kPolyEngineAbiRev = 38;
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -1316,6 +1324,7 @@ protected:
     }
     bool moe_left_ = false;
     const float* moe_left_scale_ = nullptr;
+    int moe_add_width_ = 0;   ///< moe_add()'s width (NemoChonk's 768-wide latent experts); 0: n_embd_
     /// Opt-in single whole-model graph for full-VRAM decode/window (STRATA_POLY_FULL_GRAPH=1, default OFF on Metal/HIP/SYCL).
     static bool full_graph_enabled() noexcept;
     /// Opt-in prefill speedup & Windows pinned-mirror fast path (STRATA_POLY_PREFILL_FAST=1, default OFF).

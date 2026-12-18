@@ -1,14 +1,16 @@
 // engine/src/poly/nemochonk.hpp - NemoChonk (llama.cpp architecture "nemochonk"), the 95B-A7B hybrid MoE.
 //
-// First-pass scaffolding: the metadata and tensor inventory are recognised and validated by
-// strata/poly/nemochonk_model.hpp, and Engine::open() dispatches "nemochonk" here.  The forward pass (gated
-// delta-product recurrence, DSA lightning indexer top-k mask, hyper-connection streams, latent MoE with relu^2)
-// is not implemented yet; load_geometry() throws a clear error after validation, so no weights are uploaded and no
-// tokens can be generated until the compute path lands.
+// Header validation and inventory live in strata/poly/nemochonk_model.hpp.  This class implements the forward
+// pass: static 3-stream hyper-connections, DSA attention with a lightning indexer top-k mask, the gated
+// delta-product (GDP) recurrence with 3 householder updates, dense relu^2-clamped FFNs, and the latent MoE
+// (512 experts, top 10, single up matrix + relu^2 clamped at 16) with its shared expert.
 #pragma once
 
 #include "engine.hpp"
+#include "strata/poly/nemochonk_kernels.hpp"
 #include "strata/poly/nemochonk_model.hpp"
+
+#include <vector>
 
 namespace strata::poly {
 
@@ -23,22 +25,91 @@ public:
 protected:
     void load_geometry() override;
     void load_layer(int il) override;
+    void begin_pass() override;
     size_t recurrent_floats() const override;
     void alloc_caches() override;
     void assign_scratch() override;
     int widest() const override;
-    int streams() const override { return config_.hyper_count > 0 ? config_.hyper_count : 1; }
+    int streams() const override { return hyper_ > 0 ? hyper_ : 1; }
     void layer_head(Layer& L, int il, int n) override;
     void layer_tail(Layer& L, int il, int n) override;
     void output_rows(int first, int rows, float* h) override;
     void route(int il, const float* logits, int32_t token, int* ids, float* w, float* tmp) const override;
+    void router_scores(const Layer& L, int n) override;
     void moe_shared(const Layer& L, int il, int n) override;
     void save_layer(int il, int64_t pos, uint8_t* dst) override;
+    bool can_record(int n) const override { (void) n; return false; }
+    bool layer_records() const override { return false; }
+    bool shared_recorded() const override { return false; }
 
 private:
-    [[noreturn]] void unimplemented(const char* what) const;
+    struct Block {
+        bool attention = false;
+        bool has_ffn = false;
+        bool is_moe = false;
+        // hyper-connection vectors and 3x3 mix (static, read/write converted at conversion time)
+        Dev hc_attn_read, hc_attn_write, hc_attn_mix;
+        Dev hc_ffn_read, hc_ffn_write, hc_ffn_mix;
+        Dev hc_moe_read, pre_exp_norm, routed_norm;
+        // DSA attention
+        Dev wq, wk, wv, wo;
+        Dev idx_q_norm_w, idx_q_norm_b, idx_k_norm_w, idx_k_norm_b, idx_q_b, idx_k, idx_proj;
+        // GDP recurrence
+        Dev gwq, gwk, gwv, gwo, gw_gate, g_alpha, g_beta, g_a, g_dt, g_norm, g_conv_w;
+        float* conv_state = nullptr;   ///< into state_: 3 floats per conv channel
+        float* rec_state = nullptr;    ///< into state_: heads * 64 * 128 floats
+        // dense FFN
+        Dev ffn_up, ffn_down;
+        // latent MoE matrices
+        Dev gate_inp, latent_down, latent_up;
+        std::vector<float> probs_b;    ///< exp_probs_b.bias (host)
+        // attention caches (fp16)
+        uint16_t* k_cache = nullptr;   ///< one row of head_dim halves a token
+        uint16_t* v_cache = nullptr;
+        uint16_t* idx_cache = nullptr; ///< one row of idx_dim halves a token
+    };
+
+    void attention_layer(Block& B, int il, int n);
+    void gdp_layer_run(Block& B, int n);
 
     NemochonkConfig config_;
+    std::vector<Block> blocks_;
+    Dev hc_head_read_;
+
+    int hyper_ = 0;
+    int n_head_ = 0, head_dim_ = 0, q_dim_ = 0, idx_heads_ = 0, idx_dim_ = 0, idx_top_k_ = 0;
+    int ssm_groups_ = 0, ssm_state_ = 0, ssm_inner_ = 0, ssm_v_ = 0, ssm_r_ = 3, ssm_channels_ = 0;
+    int moe_latent_ = 0;
+    bool has_decay_min_ = false;
+    float decay_min_ = 0.f, norm_eps_ = 0.f;
+    int q_width_ = 0;   ///< ssm_state * ssm_groups
+    int sel_stride_ = 0;
+
+    // device scratch (per token buffers hold rows_ tokens)
+    float* shared_x_ = nullptr;
+    float* shared_out_ = nullptr;
+    float* routed_x_ = nullptr;
+    float* layer_in_ = nullptr;
+    float* tmp_x_ = nullptr;
+    float* q_attn_ = nullptr;
+    float* k_attn_ = nullptr;
+    float* v_attn_ = nullptr;
+    float* attn_o_ = nullptr;
+    float* idx_q_ = nullptr;
+    float* idx_w_ = nullptr;
+    float* idx_k_ = nullptr;
+    float* idx_k_normed_ = nullptr;
+    float* gdp_q_ = nullptr;
+    float* gdp_k_ = nullptr;
+    float* gdp_v_ = nullptr;
+    float* gdp_alpha_ = nullptr;
+    float* gdp_beta_ = nullptr;
+    float* gdp_gate_ = nullptr;
+    float* gdp_out_ = nullptr;
+    float* latent_normed_ = nullptr;
+    int32_t* sel_ = nullptr;
+    int32_t* sel_n_ = nullptr;
+    float* idx_score_ = nullptr;
 };
 
 }  // namespace strata::poly

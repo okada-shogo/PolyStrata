@@ -7,6 +7,7 @@
 #include "mmq.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/poly/kernels.hpp"
+#include "strata/poly/nemochonk_kernels.hpp"
 
 #include <stdexcept>
 #include <string>
@@ -62,6 +63,28 @@ void gdn_block(float*, float*, float*, const float*, const float*, const float*,
     unported("block guesses (Clover)");
 }
 void coreset_mask(float*, int, int, int, float, void*) { unported("coreset routing (Clover)"); }
+
+// NemoChonk's own kernels have no Metal implementations yet.
+void relu2_clamp_rows(const float*, float*, int, int, float, void*) { unported("NemoChonk relu^2 activation"); }
+void hc_static_read(const float*, const float*, float*, const float*, float*, int, int, int, float, void*) {
+    unported("NemoChonk static hyper-connection read");
+}
+void hc_static_write(const float*, const float*, const float*, float*, int, int, int, void*) {
+    unported("NemoChonk static hyper-connection write");
+}
+void gdp_layer(const float*, const float*, const float*, const float*, const float*, const float*, const float*,
+               const float*, const float*, const float*, float*, float*, float*, int, int, int, float, bool, float,
+               void*) {
+    unported("NemoChonk gated delta-product recurrence");
+}
+void nemochonk_attend(const float*, const uint16_t*, const uint16_t*, const int32_t*, const int32_t*, int, int64_t,
+                      int, float*, int, int, float, void*) {
+    unported("NemoChonk DSA attention");
+}
+void nemochonk_idx_select_row(const float*, const float*, const uint16_t*, float*, int32_t*, int32_t*, int64_t, int,
+                              int, int, float, void*) {
+    unported("NemoChonk lightning indexer selection");
+}
 
 // the guard is Flint's (Flint::Flint() turns it on), and Flint is no Mac family: false keeps it from being asked for
 bool Mmq::half_sums(int) { return false; }

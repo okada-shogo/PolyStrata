@@ -569,7 +569,8 @@ bool cpu_expert_types_ok(int gu_type, int d_type, int n_embd, int n_ff, std::str
 void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, int gu_type, int u_type, int d_type,
                  int n_embd, int n_ff, const float* x, float limit, bool gelu, float* out,
                  const std::function<void()>* meanwhile, const uint8_t* late, const std::function<void(int)>* wait,
-                 float situ_beta, float situ_lb) {
+                 float situ_beta, float situ_lb, int n_out, bool single_up, float relu_clamp) {
+    const int out_w = n_out > 0 ? n_out : n_embd;
     const Rows tg = rows_of(gu_type), tu = rows_of(u_type), td = rows_of(d_type);
     const size_t gu_row = Q::row_bytes(gu_type, n_embd);
     const size_t u_row = Q::row_bytes(u_type, n_embd);
@@ -713,7 +714,7 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
         if (late && late[byp[i0]]) (*wait)(byp[i0]);
         const CpuExpert& e = experts[byp[i0]];
         const int r0 = (t % gu_tasks) * per, r1 = std::min(n_ff, r0 + per);
-        if (e.tmac_gate && e.tmac_up) {
+        if (!single_up && e.tmac_gate && e.tmac_up) {
             const size_t g_tile_b = Q::tmac_tile_bytes(n_embd, e.tmac_gu_fmt);
             const size_t u_tile_b = Q::tmac_tile_bytes(n_embd, e.tmac_u_fmt);
             const size_t u_blk_step = own_lut_u ? x_blk_u : x_blk_g;
@@ -775,10 +776,12 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
                     as[k] = actp + (size_t) experts[byp[i + k]].row * a_bytes;
                     aus[k] = actup + (size_t) experts[byp[i + k]].row * au_step;
                 }
-                for (int q = 0; q < span;) {
-                    const int nr = q + 4 <= span ? 4 : 1;
-                    products(tg, n_embd, nr, m, gs_tile + q, e.gate + (size_t) (r0 + q) * gu_row, gu_row, as);
-                    q += nr;
+                if (!single_up) {
+                    for (int q = 0; q < span;) {
+                        const int nr = q + 4 <= span ? 4 : 1;
+                        products(tg, n_embd, nr, m, gs_tile + q, e.gate + (size_t) (r0 + q) * gu_row, gu_row, as);
+                        q += nr;
+                    }
                 }
                 for (int q = 0; q < span;) {
                     const int nr = q + 4 <= span ? 4 : 1;
@@ -788,7 +791,22 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
                 for (int k = 0; k < m; ++k, ++i) {
                     const int j = byp[i];
                     float* dst = hp + (size_t) j * n_ff + r0;
-                    if (situ_beta > 0.f) {
+                    if (single_up) {
+                        if (relu_clamp > 0.f) {
+                            for (int q = 0; q < span; ++q) {
+                                float v = us_tile[q][k] * e.up_scale;
+                                v = relu_clamp * std::tanh(v / relu_clamp);
+                                if (v < 0.f) v = 0.f;
+                                dst[q] = v * v;
+                            }
+                        } else {
+                            for (int q = 0; q < span; ++q) {
+                                float v = us_tile[q][k] * e.up_scale;
+                                if (v < 0.f) v = 0.f;
+                                dst[q] = v * v;
+                            }
+                        }
+                    } else if (situ_beta > 0.f) {
                         if (situ_lb > 0.f) {
                             for (int q = 0; q < span; ++q) {
                                 const float g = gs_tile[q][k] * e.gate_scale;
@@ -837,9 +855,9 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
         return !(v && v[0] == '0');
     }();
     const int d_per = any_lut_d ? Q::kTmacTileM : kRowsPerDownTask;
-    const int d_tasks = (n_embd + d_per - 1) / d_per;
+    const int d_tasks = (out_w + d_per - 1) / d_per;
     workers.run(d_tasks, [&](int t) {
-        const int r0 = t * d_per, r1 = std::min(n_embd, r0 + d_per);
+        const int r0 = t * d_per, r1 = std::min(out_w, r0 + d_per);
         const int span = r1 - r0;
         if (any_lut_d) {
             static thread_local std::vector<float> tile_one;
@@ -914,7 +932,7 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
                 for (int row = 0; row < rows; ++row) {
                     float acc = 0.f;
                     for (; j < n && experts[j].row == row; ++j) acc += experts[j].weight * s[j];
-                    out[(size_t) row * n_embd + r0 + q] = acc;
+                    out[(size_t) row * out_w + r0 + q] = acc;
                 }
             }
             return;
@@ -983,7 +1001,7 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
             for (int row = 0; row < rows; ++row) {
                 float acc = 0.f;
                 for (; j < n && experts[j].row == row; ++j) acc += experts[j].weight * s[j];
-                out[(size_t) row * n_embd + r0 + q] = acc;
+                out[(size_t) row * out_w + r0 + q] = acc;
             }
         }
     });
