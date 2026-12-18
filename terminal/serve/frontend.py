@@ -252,6 +252,35 @@ _EFFORT_QWEN4 = {"none": None, "off": None, "minimal": None, "disabled": None, "
 _EFFORT_INKLING = {"none": None, "off": None, "disabled": None, "false": None,
                    "minimal": "minimal", "low": "low", "medium": 0.4, "high": "high",
                    "xhigh": "xhigh", "max": "max", "maximum": "max"}
+# NemoChonk's chat template accepts only low, high or max (default low).  Everything a client may send is clamped into
+# those three levels: none/off/minimal/low -> low, medium/high -> high, xhigh/max -> max.
+_EFFORT_NEMOCHONK = {"none": "low", "off": "low", "disabled": "low", "false": "low",
+                     "minimal": "low", "min": "low", "low": "low",
+                     "medium": "high", "med": "high", "high": "high",
+                     "xhigh": "max", "max": "max", "maximum": "max"}
+NEMOCHONK_DEFAULT_EFFORT = "low"
+NEMOCHONK_EFFORTS = ("low", "high", "max")
+
+
+def nemochonk_effort_level(value=None, default: str = NEMOCHONK_DEFAULT_EFFORT) -> str:
+    """A client/config reasoning effort -> one of NemoChonk's template levels (low, high, max)."""
+    if value is None or value == "":
+        return default
+    if isinstance(value, bool):
+        return "low" if value is False else default
+    key = str(value).strip().lower()
+    return _EFFORT_NEMOCHONK.get(key, default)
+
+
+def nemochonk_template_kwargs(kwargs: dict, default: str = NEMOCHONK_DEFAULT_EFFORT) -> dict:
+    """The kwargs NemoChonk's template reads: reasoning_effort is always one of low, high or max (thinking off is the
+    template's lowest level, low; the template has no separate switch)."""
+    out = {k: v for k, v in kwargs.items() if k not in ("reasoning_effort", "enable_thinking")}
+    value = "low" if kwargs.get("enable_thinking") is False else kwargs.get("reasoning_effort")
+    out["reasoning_effort"] = nemochonk_effort_level(value, default)
+    return out
+
+
 _FAMILY: str | None = None
 
 
@@ -268,6 +297,9 @@ def use_family(family: str | None) -> None:
         return
     if family == "inkling":
         EFFORT.update(_EFFORT_INKLING)
+        return
+    if family == "nemochonk":
+        EFFORT.update(_EFFORT_NEMOCHONK)
         return
     if family == "qwen4":
         EFFORT.update(_EFFORT_QWEN4)
@@ -4316,6 +4348,261 @@ class InklingOutputParser(OutputParser):
                 return out
 
 
+NEMO_THINK, NEMO_THINK_END = "[THINK]", "[/THINK]"
+NEMO_CALLS, NEMO_ARGS = "[TOOL_CALLS]", "[ARGS]"
+NEMO_RESULTS, NEMO_RESULTS_END = "[TOOL_RESULTS]", "[/TOOL_RESULTS]"
+NEMO_NAME_MAX = 256
+
+
+def _nemo_held_tail(text: str, tags) -> int:
+    """Like _held_tail, for tags that do not start with '<' (NemoChonk's [THINK], [TOOL_CALLS], ...)."""
+    if not text:
+        return 0
+    max_hold = max(len(t) for t in tags) - 1
+    if max_hold <= 0:
+        return 0
+    for n in range(min(len(text), max_hold), 0, -1):
+        tail = text[-n:]
+        if any(t.startswith(tail) for t in tags):
+            return n
+    return 0
+
+
+def nemochonk_forced_call(force: str | None) -> str | None:
+    """forced_call()'s opening of a call, in NemoChonk's spelling: [TOOL_CALLS]NAME[ARGS]."""
+    if not force:
+        return None
+    name = force.partition(FUNC_START)[2].partition(">")[0].strip()
+    if name:
+        return NEMO_CALLS + name + NEMO_ARGS
+    return NEMO_CALLS if CALL_START in force else None
+
+
+def _nemo_json_end(text: str) -> int:
+    """Where a JSON object at the start of `text` (after whitespace) ends, just past its closing brace; -1 if it does
+    not start with an object or has not closed yet.  Strings and escapes are skipped."""
+    i, n = 0, len(text)
+    while i < n and text[i].isspace():
+        i += 1
+    if i >= n or text[i] != "{":
+        return -1
+    depth, in_str = 0, False
+    esc = False
+    while i < n:
+        c = text[i]
+        if in_str:
+            if esc:
+                esc = False
+            elif c == "\\":
+                esc = True
+            elif c == '"':
+                in_str = False
+        else:
+            if c == '"':
+                in_str = True
+            elif c in "{[":
+                depth += 1
+            elif c in "}]":
+                depth -= 1
+                if depth == 0:
+                    return i + 1
+                if depth < 0:
+                    return -1
+        i += 1
+    return -1
+
+
+class NemochonkOutputParser(OutputParser):
+    """The parser for NemoChonk's replies (architecture ``nemochonk``, pre-tokenizer ``tekken-num3``), the Mistral
+    NemoChonk template format::
+
+        [THINK]...[/THINK]answer[TOOL_CALLS]NAME[ARGS]{json}
+
+    The reasoning block is optional (a reply may start with content or a call), and ``[TOOL_CALLS]`` also ends an
+    unclosed reasoning block.  Each call is ``[TOOL_CALLS]NAME[ARGS]`` followed by one JSON object; several calls
+    follow one another directly.  ``[TOOL_RESULTS]...[/TOOL_RESULTS]`` markers are the template's tool-result wrapper
+    and are not sent to the client (the text inside them is content).
+
+    A call counts only for a tool the request declared (OutputParser's rule); one for another name stays the text it
+    was written as.  ``stream_tools`` announces a call once its name is complete and its arguments follow whole when
+    the JSON object closes."""
+
+    STATES = {"start": "content", "thinking": "reasoning", "content": "content", "call": "call"}
+
+    def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
+                 recover: bool = False, declared_only: bool = False, deferred: bool = False,
+                 call_format: str = "nemochonk", opened: bool = False, compact_think: bool = False,
+                 plain_content: bool = False):
+        super().__init__(thinking=thinking, tools=tools, stream_tools=stream_tools, recover=False,
+                         declared_only=declared_only, deferred=deferred, call_format="function", opened=False,
+                         compact_think=compact_think, plain_content=plain_content)
+        self.think_open = NEMO_THINK
+        self.think_end = NEMO_THINK_END
+        self.opening = False
+        self.ink = ""
+        self.mode = "start"
+        self.lead = False
+        self.scall = None
+
+    @property
+    def state(self) -> str:
+        mode = getattr(self, "mode", None)
+        return self.STATES[mode] if mode is not None else self._state
+
+    @state.setter
+    def state(self, value: str):
+        self._state = value
+
+    @property
+    def clean(self) -> bool:
+        return not self.ink
+
+    def feed(self, delta: str) -> list[Event]:
+        if self.plain_content and self.mode in ("start", "content"):
+            self.mode = "content"
+            if self.lead:
+                delta = delta.lstrip("\n")
+                if delta:
+                    self.lead = False
+            return [Event("content", delta)] if delta else []
+        if delta:
+            self.ink += delta
+        return self._read(False)
+
+    def finish(self, reason: str | None = None) -> list[Event]:
+        return self._read(True)
+
+    def _read(self, final: bool) -> list[Event]:
+        out: list[Event] = []
+        while True:
+            s = self.ink
+            if self.mode == "start":
+                if s.startswith(NEMO_THINK):
+                    self.ink, self.mode = s[len(NEMO_THINK):], "thinking"
+                    continue
+                if not s:
+                    return out
+                if not final and NEMO_THINK.startswith(s):
+                    return out
+                self.mode = "content"
+                continue
+            if self.mode == "thinking":
+                ends = [(s.find(t), len(t), t) for t in (NEMO_THINK_END, NEMO_CALLS) if s.find(t) >= 0]
+                if not ends:
+                    hold = 0 if final else _nemo_held_tail(s, (NEMO_THINK_END, NEMO_CALLS))
+                    text = s if final else s[:len(s) - hold]
+                    if text:
+                        out.append(Event("reasoning", self._track(text)))
+                    self.ink = "" if final else s[len(text):]
+                    return out
+                at, n, tag = min(ends)
+                if at > 0:
+                    out.append(Event("reasoning", self._track(s[:at])))
+                self.ink = s[at + n:]
+                self._reset_track()
+                if tag == NEMO_CALLS:
+                    self.mode = "call"
+                else:
+                    self.mode, self.lead = "content", True
+                continue
+            if self.mode == "content":
+                if self.lead:
+                    s = self.ink.lstrip("\n")
+                    if not s:
+                        self.ink = ""
+                        return out
+                    self.ink, self.lead = s, False
+                found = []
+                for tag in (NEMO_CALLS, NEMO_RESULTS, NEMO_RESULTS_END):
+                    i = s.find(tag)
+                    if i >= 0:
+                        found.append((i, len(tag), tag))
+                if found:
+                    at, n, tag = min(found)
+                    pre = s[:at]
+                    if tag == NEMO_CALLS:
+                        pre = pre.rstrip("\n")
+                    if pre:
+                        out.append(Event("content", self._track(pre)))
+                    self.ink = s[at + n:]
+                    if tag == NEMO_CALLS:
+                        self.mode = "call"
+                    continue
+                hold = 0 if final else _nemo_held_tail(s, (NEMO_CALLS, NEMO_RESULTS, NEMO_RESULTS_END))
+                if final:
+                    text = s
+                else:
+                    k = len(s) - hold
+                    while k > 0 and s[k - 1] == "\n":
+                        k -= 1
+                    text = s[:k]
+                if text:
+                    out.append(Event("content", self._track(text)))
+                self.ink = "" if final else s[len(text):]
+                return out
+            if self.mode == "call":
+                at = s.find(NEMO_ARGS)
+                if at < 0:
+                    if final or len(s) > NEMO_NAME_MAX:
+                        out.append(Event("content", NEMO_CALLS + s))
+                        self.ink, self.mode, self.scall = "", "content", None
+                        return out
+                    return out
+                raw_name = s[:at].strip()
+                name = self.aliases.get(raw_name, raw_name)
+                rest = s[at + len(NEMO_ARGS):]
+                if not raw_name or any(c.isspace() for c in raw_name) or len(raw_name) > NEMO_NAME_MAX:
+                    out.append(Event("content", NEMO_CALLS + s))
+                    self.ink, self.mode, self.scall = "", "content", None
+                    return out
+                if not self._callable(name):
+                    if self.schemas:
+                        self.unread += 1
+                        if len(self.unread_names) < 5:
+                            self.unread_names.append(name[:80])
+                    out.append(Event("content", NEMO_CALLS + s))
+                    self.ink, self.mode, self.scall = "", "content", None
+                    return out
+                if self.stream_tools and self.scall is None:
+                    self.scall = ToolCall(name=name, arguments={})
+                    out.append(Event("tool_start", call=self.scall))
+                end = _nemo_json_end(rest)
+                if end < 0:
+                    if not final:
+                        return out
+                    out.append(Event("content", NEMO_CALLS + s))
+                    self.ink, self.mode, self.scall = "", "content", None
+                    return out
+                body = rest[:end]
+                raw_call = NEMO_CALLS + s[:at + len(NEMO_ARGS) + end]
+                try:
+                    args = json.loads(body)
+                except ValueError:
+                    args = None
+                if isinstance(args, str):
+                    try:
+                        args = json.loads(args)
+                    except ValueError:
+                        args = None
+                if not isinstance(args, dict):
+                    out.append(Event("content", raw_call))
+                    self.ink, self.mode, self.scall = rest[end:], "content", None
+                    self.lead = True
+                    continue
+                call = ToolCall(name=name, arguments=args)
+                if self.stream_tools:
+                    if self.scall is not None:
+                        call.id = self.scall.id
+                        out.append(Event("tool_args", json.dumps(args, ensure_ascii=False), call=self.scall))
+                    else:
+                        out.append(Event("tool_start", call=call))
+                        out.append(Event("tool_args", json.dumps(args, ensure_ascii=False), call=call))
+                out.append(Event("tool_call", call=call))
+                self.ink = rest[end:]
+                self.mode, self.lead, self.scall = "content", True, None
+                continue
+
+
 class Hy4OutputParser(OutputParser):
     """The parser for Hy4-Flash: the model writes its reasoning and its calls with tagged tokens (`<think:opensource>`, `<tool_calls:opensource>`, `<arg_key:opensource>` ...);
     serve/hy4_dialect.py turns them into the form OutputParser reads as the text arrives, and everything else (reasoning, content, declared-tool rules, recovery) is
@@ -4347,4 +4634,5 @@ def parser_for_template(source: str | None):
     here reads keep OutputParser (the same class as before this existed)."""
     from serve import toolformat
     kind = toolformat.tool_format(source or "")
-    return Hy4OutputParser if kind == "hy4" else JsonOutputParser if kind == "json" else OutputParser
+    return (Hy4OutputParser if kind == "hy4" else NemochonkOutputParser if kind == "nemochonk"
+            else JsonOutputParser if kind == "json" else OutputParser)

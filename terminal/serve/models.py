@@ -37,12 +37,15 @@ BACKENDS = {
     "laguna": "laguna",
     "inkling2_loop": "inkling2_loop",
     "inkling2": "inkling2_loop",   # Unsloth's top-level files: the same engine (inkling2.cpp)
+    "nemochonk": "nemochonk",      # SCAFFOLD below keeps it unavailable until end-to-end verification
 }
-# Recognised architectures whose strata-poly path is still a scaffold (engine/src/poly/nemochonk.cpp validates the
-# header and refuses to load).  The catalog names the backend but does not offer the model as runnable.
+# Recognised architectures not yet offered as runnable by the catalog.  NemoChonk's strata-poly forward path
+# (engine/src/poly/nemochonk.cpp) is implemented, but it has not been verified end-to-end (llama.cpp logits/token
+# parity and the full server/template/tool round trip): TODO remove "nemochonk" from SCAFFOLD only after that check.
 SCAFFOLD = {
-    "nemochonk": "NemoChonk (architecture 'nemochonk') is recognised, but the strata-poly compute path is not "
-                 "implemented yet (metadata/tensor validation only)",
+    "nemochonk": "NemoChonk (architecture 'nemochonk') is recognised and has a strata-poly forward path, but is not "
+                 "yet verified end-to-end (llama.cpp parity and server template/parser); marked unavailable until "
+                 "that check passes",
 }
 # a routed expert's tensors: they stay in the file and are held in VRAM as far as it has room
 EXPERT = re.compile(r"\.ffn_(gate|up|down|gate_up)_exps\.weight$")

@@ -105,7 +105,7 @@ class Registry(unittest.TestCase):
         self.assertEqual((entry["backend"], entry["status"], entry["quantization"], entry["params_total"],
                           entry["params_active"]),
                          ("nemochonk", "unavailable", "IQ2_M", "95B", "7B"))
-        self.assertIn("not implemented", entry["problem"])
+        self.assertIn("not yet verified end-to-end", entry["problem"])
         g = registry._gguf(self.root / file)
         self.assertEqual((g["layers"], g["experts"], g["experts_used"], g["context_trained"], g["runnable"]),
                          (40, 512, 10, 1048576, False))

@@ -947,6 +947,22 @@
    ]
   }
  },
+ "nemochonk/IQ2_M": {
+  "engine": "strata-poly",
+  "archs": [
+   "nemochonk"
+  ],
+  "files": [
+   "NemoChonk-Nano-95B-A7B-Preview-IQ2_M.gguf"
+  ],
+  "repo": "AtomicChat/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+  "pins": {
+   "NemoChonk-Nano-95B-A7B-Preview-IQ2_M.gguf": [
+    34709497440,
+    "c2dd934ffc6a39a110ba631eacce42eba028d86d7238b731d33153f4380ebd02"
+   ]
+  }
+ },
  "flint/UD-Q4_K_XL": {
   "engine": "strata-poly",
   "archs": [

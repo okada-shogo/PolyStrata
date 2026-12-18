@@ -1,12 +1,13 @@
-# NemoChonk Nano 95B A7B Preview (scaffold)
+# NemoChonk Nano 95B A7B Preview (strata-poly, experimental)
 
-**Status: recognition + metadata/tensor validation only; the engine cannot run it yet.** `strata-poly` recognises
-`general.architecture = "nemochonk"`, validates its GGUF header against the reference layout, and then refuses with
-a clear error after validation (`engine/src/poly/nemochonk.cpp`). The catalog lists the model as unavailable with
-the reason; no weights are loaded and no tokens are generated. The forward-pass kernels are the next phase.
+**Status: host wiring and a strata-poly forward path are implemented; the engine has run on the 8 GB RTX 3070 test
+box, but llama.cpp logits/token parity and the full server/tool round trip are not verified end-to-end yet.**
+`terminal/serve/models.py` therefore keeps `nemochonk` in `SCAFFOLD` (unavailable in the catalog) with a TODO to
+flip it to runnable only after that verification.
 
 The reference implementation is llama.cpp PR #35028 (branch `xsn/nemochonk`, `src/models/nemochonk.cpp`,
-`conversion/nemochonk.py`), whose graph and kernels are the target for parity.
+`conversion/nemochonk.py`, template `models/templates/mistralai-NemoChonk.jinja`), whose graph and kernels are the
+target for parity.
 
 ## Facts from the IQ2_M GGUF header
 
@@ -27,7 +28,7 @@ Measured from `NemoChonk-Nano-95B-A7B-Preview-IQ2_M.gguf` (34,709,497,440 bytes,
 | activation | relu-clamped at 16 (`16 * tanh(relu(x) / 16)`), squared; single up matrix, no gate matrix |
 | context | 1,048,576 |
 | vocabulary | 262,144 tokens, GPT-2 BPE, `tokenizer.ggml.pre = "tekken-num3"`, 532,391 merges |
-| MTP / vision | none in this field: no `nextn_predict_layers` or MTP tensors, no vision tensors |
+| MTP / vision | none in this file: no `nextn_predict_layers` or MTP tensors, no vision tensors |
 
 Tensor types: F32 518, Q8_0 402, F16 72, IQ2_S 54, IQ3_S 2. `ffn_up_exps.weight` is IQ2_S in all 28 MoE
 layers; `ffn_down_exps.weight` is IQ2_S except layers 3 and 4 (IQ3_S). Dense, router, latent and shared-expert
@@ -48,20 +49,32 @@ matrices are Q8_0/F32; `token_embd.weight` and `output.weight` are Q8_0 `[3072, 
 
 Top level: `token_embd.weight`, `output.weight`, `output_norm.weight`, `hc_head_read.weight`.
 
-## Wired so far
+## Wired
 
 * `engine/include/strata/poly/nemochonk_model.hpp`: header-only metadata + tensor-inventory validator; checks all
   1,048 tensors of the IQ2_M file against the llama.cpp layout.
-* `engine/src/poly/nemochonk.hpp/.cpp`: `Engine::open()` dispatch for `nemochonk`; validates and refuses clearly
-  until the compute path exists.
-* `engine/tests/core/nemochonk_model_test.cpp`: synthetic negative/positive cases plus `--real FILE` header check.
-* `terminal/serve/models.py`: catalog entry for the arch (backend `nemochonk`, scaffold/unavailable reason) and
-  parameter parsing fallback from `general.name` (the file's `general.size_label` is `512x5.2B`).
-* `terminal/serve/server_parts/http_api.py`: family model name `nemochonk-nano-95b-a7b-preview`.
-* `terminal/tools/strata_tokenizer.py`: `tekken-num3` pre-tokenizer (right-aligned numeric groups of three) with
-  `ignore_merges`; `terminal/serve/fixtures/nemochonk_chat_template.jinja` is the GGUF's embedded template.
-* `terminal/serve/server.py`: `[INST]` turn opener for `pre == "tekken-num3"`.
+* `engine/src/poly/nemochonk.hpp/.cpp`: `Engine::open()` dispatch for `nemochonk`, weights/caches, GDP, DSA/indexer,
+  static hyper-connections, latent single-up MoE and output head; kernels in `nemochonk_kernels.cu` (plus Metal
+  stubs) and single-up CPU experts in `engine/src/poly/cpu_experts.cpp`.
+* `engine/src/poly/nemochonk_cpu_test.cpp`: host test of the single-up CPU expert math (relu^2 clamp, output width,
+  weighted sum), no GPU or model.
+* `engine/tests/core/nemochonk_model_test.cpp`: synthetic negative/positive header cases plus `--real FILE` check.
+* `terminal/serve/nemochonk_chat_template.jinja`: full Mistral/NemoChonk template with tools, `[THINK]`,
+  `[TOOL_CALLS]/[ARGS]` and `[TOOL_RESULTS]`; setup writes it over the GGUF's short embedded template and
+  `server.load_chat_template()` falls back to it for a short/missing embedded one.
+* `terminal/serve/frontend.py`: `NemochonkOutputParser` (`[THINK]...[/THINK]`, `[TOOL_CALLS]NAME[ARGS]{json}`,
+  `[TOOL_RESULTS]` markers, streamed `tool_start`/`tool_args`/`tool_call`, declared-tool checks) and
+  `nemochonk_template_kwargs` / effort mapping (`none`/`minimal`/`low` -> `low`, `medium`/`high` -> `high`,
+  `xhigh`/`max` -> `max`; default `low`).
+* `terminal/serve/server.py`: NemoChonk `call_format` from pre-tokenizer `tekken-num3`, OpenAI-shaped tools,
+  `eos` stop id, `[TOOL_CALLS]` tool_choice="none" ban id, reasoning-effort metadata/default `low`, template
+  selection.
+* `terminal/serve/models.py`: `BACKENDS["nemochonk"]`; still in `SCAFFOLD` (unavailable) with the TODO above.
+* `terminal/serve/server_parts/http_api.py`: `FAMILY_MODEL_NAMES["nemochonk"]` and effort validation.
+* `terminal/setup.py`: `FAMILIES["nemochonk"]` (AtomicChat IQ2_M pin), `POLY_GGUF_ARCHS["nemochonk"]`,
+  template copy, `reasoning_effort: "low"` in new configs, one-card/one-request notes.
+* `terminal/tools/strata_inspect.py`: `POLY_ARCHS["nemochonk"]` and verdict; `data/gguf_fingerprints.json` row.
+* `terminal/tools/strata_tokenizer.py`: `tekken-num3` pre-tokenizer with `ignore_merges`.
 
-Not implemented yet: weight loading, caches/state allocation, GDP recurrence, DSA/indexer attention, hyper-connection
-stream mixing, latent MoE with relu^2, output head, MTP/vision, server output parser for `[THINK]`/`[TOOL_CALLS]`,
-and a `setup.py` family entry. See `~/runs/nemochonk-polystrata-plan.md` for the detailed port plan and test status.
+Not yet verified: llama.cpp logits/token parity on a fixed prompt, tool/parser behavior on real model output,
+MTP/vision (absent from this file), and full CUDA/HIP/Metal build checks after the forward path.

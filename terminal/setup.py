@@ -154,6 +154,7 @@ HF_REVISIONS = {
     "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF": "5ad37d0645bfce69cab202c1077fad1243e25bed",            # 2026-12-08 (2026-12-07 MTP update; GSQ-RCO IQ2_S / Q2_K_XL / IQ3_XXS / IQ3_S)
     "ukisai/Swift-Qwen4-35B-A3B-GSQ-RCO-GGUF": "e7d39139c8de44ba535ae9b10c56bfa34870f160",  # 2026-12-11 (GSQ-RCO IQ2_S / Q2_K_XL / IQ3_XXS / IQ3_S)
     "RadixArk/Qwen4-35B-A3B-Dflash2": "cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7",
+    "AtomicChat/NemoChonk-Nano-95B-A7B-Preview-GGUF": "33135485d074dfb14ae97e65f0c42b35b320fa89",              # 2026-12-17 (IQ2_M without MTP)
 }
 
 
@@ -1004,6 +1005,24 @@ FAMILIES = {
                            (402278560, "2ec78510da837e8fc3be54a14757a0c5fbd2d8d9e85a0d92853fafdf674f3773"),
                            "mmproj-F16.gguf":
                            (639348160, "3bff75ffeb2d6e0371ba7bd42e30d26a7d98aea681fa44b03b5a20891cfa2c5f")}},
+    # NemoChonk Nano 95B A7B Preview (llama.cpp's nemochonk, PR #35028): a hybrid of sparse DSA attention and gated
+    # delta-product recurrence with static hyper-connections, latent single-up MoE and a 1M context.  The GGUF embeds a
+    # short text-only template; setup writes the full Mistral/NemoChonk template (serve/nemochonk_chat_template.jinja)
+    # with tools and tool results.  Experimental: one NVIDIA card, one request at a time, fp16 caches only.
+    "nemochonk": {"title": "NemoChonk Nano 95B A7B Preview", "by": "Mistral AI; GGUF by AtomicChat",
+                  "about": "experimental, on the strata-poly engine: one NVIDIA card, one request at a time; a 34.7 GB "
+                           "file, ~37 GB of RAM beside an 8 GB card (its experts do not fit in 8 GB of VRAM); no images",
+                  "hf": hf("AtomicChat/NemoChonk-Nano-95B-A7B-Preview-GGUF") + "NemoChonk-Nano-95B-A7B-Preview-IQ2_M/",
+                  "file": "NemoChonk-Nano-95B-A7B-Preview-IQ2_M.gguf", "shards": 1,
+                  "tag": "nemochonk-", "name": "nemochonk-nano-95b-a7b-preview", "engine": "poly", "vision": False,
+                  "experimental": True, "one_card": True, "one_request": True, "ran_on_gb": 8,
+                  "row_bytes": 10240,
+                  "chat_template": "serve/nemochonk_chat_template.jinja",
+                  "models": {"IQ2_M": {"about": "2-bit importance-matrix experts (AtomicChat build, no MTP head)",
+                                       "download_gb": 34.7, "ram_gb": 37, "arena_gb": 29.242687488,
+                                       "vram_beside_gb": 5.7}},
+                  "sha256": {"NemoChonk-Nano-95B-A7B-Preview-IQ2_M.gguf":
+                             (34709497440, "c2dd934ffc6a39a110ba631eacce42eba028d86d7238b731d33153f4380ebd02")}},
     # Flint (llama.cpp's flint): no draft block and no image encoder.  Its window layers' caches are rings, so a context
     # token is the full layers' rows only.  UD-Q4_K_XL is taken unasked only with 15 GB of RAM past its estimate,
     # about 40 GB beside an 8 GB card: on the 32 GB laptop its file did not stay in RAM beside the desktop's programs,
@@ -4715,7 +4734,7 @@ def sha256_matches(s: Path, size: int, sha: str) -> bool:
 # code by; the families not listed are qwen35moe
 POLY_GGUF_ARCHS = {"glm": ("glm5-next", "glm5next"), "deepseek": ("deepseek4",), "lfm25": ("lfm2moe",),
                    "gemma4": ("gemma4",), "flint": ("flint",), "kolibri": ("kolibri1",), "clover": ("clover_moe",),
-                   "inkling": ("inkling2_loop", "inkling2")}
+                   "inkling": ("inkling2_loop", "inkling2"), "nemochonk": ("nemochonk",)}
 
 
 def gguf_arch(s: Path) -> str:
@@ -11803,6 +11822,18 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
         name, size, sha = fam["template"]
         download(fam["template_hf"] + name, tpl, "chat template")
         verify_sha256(tpl, size, sha)
+    if fam.get("chat_template"):                   # a family whose GGUF embeds a short text-only template
+        src = ROOT / fam["chat_template"]
+        if not src.is_file():
+            src = Path(__file__).resolve().parent / fam["chat_template"]
+        if src.is_file():
+            text = src.read_text(encoding="utf-8")
+            if not tpl.exists() or tpl.read_text(encoding="utf-8", errors="replace") != text:
+                tpl.parent.mkdir(parents=True, exist_ok=True)
+                tpl.write_text(text, encoding="utf-8", newline="\n")
+                ok(f"chat template: {tpl.name} (the full tools/template from {fam['chat_template']})")
+        else:
+            warn(f"the full chat template {fam['chat_template']} is missing; using the GGUF's own")
     # The engine counts which experts are used and writes the counts back when it stops, so its profile is a file of
     # this install's own: it starts as the counts the repository ships, or with none where it ships none.
     profile = prepare_expert_profile(pack, d.get("profile", fam.get("profile")))
@@ -11953,6 +11984,8 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
             done.pop("mtp", None)
         if family == "inkling" and "reasoning_effort" not in done:
             done["reasoning_effort"] = inkling_default_effort(model)
+        if family == "nemochonk" and "reasoning_effort" not in done:
+            done["reasoning_effort"] = "low"
         parallel = int(done.get("parallel") or 1)
         if family == "inkling" and "--draft-model" in done.get("args", []) and (
                 parallel >= 2 or done.get("layer_split") or "--layer-split" in done.get("args", [])

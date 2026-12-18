@@ -110,6 +110,9 @@ def main():
         # the pack's pre-tokenizer, as tools/strata_tokenizer.py names it (Gemma 4's file has a tokenizer model and no pre)
         pre = ST.MODELS.get(kv.get("tokenizer.ggml.model")) or kv.get("tokenizer.ggml.pre", "qwen35")
         template, source = kv.get("tokenizer.chat_template"), f"{owner}@{rev} {path}"
+        if d.get("chat_template"):                 # a family whose full template ships with setup (NemoChonk)
+            local = Path(setup.ROOT) / d["chat_template"]
+            template, source = local.read_text(encoding="utf-8"), str(d["chat_template"])
         if template is None and d.get("template"):
             name, size, sha = d["template"]
             raw = get(END + d["template_hf"].split("huggingface.co", 1)[1] + name)

@@ -349,6 +349,8 @@ from serve.server_parts.openai_api import (  # noqa: F401  (moved unchanged, fil
 from serve.frontend import (CALL_END, CALL_START, DSML, FUNC_END, FUNC_START, GEMMA_CALL, IMAGE_PARTS, LFM2_CALL, TEXT_PARTS, THINK_END,  # noqa: E402
                             ChatTemplate, Event, OutputParser,
                             InklingOutputParser, INK_END, INK_MSG, INK_TEXT_OPEN, inkling_forced_call,
+                            NemochonkOutputParser, NEMO_CALLS, NEMOCHONK_DEFAULT_EFFORT, NEMOCHONK_EFFORTS,
+                            nemochonk_effort_level, nemochonk_forced_call, nemochonk_template_kwargs,
                             parser_for_template, anthropic_cache_breakpoints, anthropic_to_messages, anthropic_tools, _filter_empty_turns, _text_of,
                             forced_call, gemma_model_turn, images_of, literal_tags, mark_think_literals, openai_to_messages, require_messages,
                             tool_choice_of, unmark_think_literals)
@@ -8108,18 +8110,22 @@ class Service:
         self.qwen4 = (pre == "qwen4") or bool(getattr(self.template, "_is_qwen4", False))
         self.call_format = "glm" if pre in ("glm4", "glm5", "flint", "laguna") else "gemma" if pre == "gemma4" else \
             "dsml" if pre in ("joyai-llm", "deepseek-v3") else "lfm2" if pre == "lfm2" else \
-            "inkling" if pre == "inkling2" else "function"
+            "inkling" if pre == "inkling2" else "nemochonk" if pre == "tekken-num3" else "function"
         self.text_open_ids = []
         if self.call_format == "inkling":       # its replies are typed blocks, whatever its template says of tools
             self.parser_cls = InklingOutputParser
             self.text_open_ids = tokenizer.encode(INK_TEXT_OPEN, parse_special=True)
             self._force_text = inkling_forced_call
+        elif self.call_format == "nemochonk":   # [THINK]...[/THINK], [TOOL_CALLS]NAME[ARGS]{...}
+            self.parser_cls = NemochonkOutputParser
+            self._force_text = nemochonk_forced_call
         self.set_family("hy4" if self.hy4 else "inkling" if self.call_format == "inkling"
+                        else "nemochonk" if self.call_format == "nemochonk"
                         else "qwen4" if self.qwen4 else None)
         openers = TURN_OPENERS_OF_PRE.get(pre) or TURN_OPENERS[self.call_format]
         # templates that read a tool as OpenAI sends it, {"type": "function", "function": {...}}: Gemma's and DeepSeek's
         # look inside it, and Laguna's prints it whole (vLLM and llama.cpp give it the request's tools as they are)
-        self.openai_tools = self.call_format in ("gemma", "dsml") or pre == "laguna"
+        self.openai_tools = self.call_format in ("gemma", "dsml", "nemochonk") or pre == "laguna"
         self.turn_ids = frozenset(t[0] for t in (tokenizer.encode(s, parse_special=True)
                                                  for s in openers) if len(t) == 1)
         self.engine.turn_ids = self.turn_ids            # the GEN line's turn_at (StrataEngine.turn_key)
@@ -8144,6 +8150,12 @@ class Service:
             for end in ("<|user|>", "<|observation|>", "<|developer|>"):
                 ids = tokenizer.encode(end, parse_special=True)
                 self.stop_ids |= set(ids if len(ids) == 1 else [])
+        elif self.call_format == "nemochonk":
+            # the GGUF's eos (</s>) ends the reply; the template's control tokens stay literals inside messages
+            special = getattr(tokenizer, "special_ids", None) or {}
+            eos = special.get("tokenizer.ggml.eos_token_id", special.get("tokenizer.ggml.eos"))
+            if eos is not None:
+                self.stop_ids = {int(eos)}
         # Single-token tool-call opening markers for this model family, hard-banned via logit_bias=-100
         # when tool_choice="none" so the rendered tools block stays in the prompt (preserving KV cache
         # prefix reuse) while the sampler cannot open a tool call.
@@ -8157,6 +8169,7 @@ class Service:
                 "dsml": ("<" + DSML + "tool_calls>", "<" + DSML + "invoke", DSML),
                 "lfm2": (LFM2_CALL,),
                 "inkling": ("<|content_invoke_tool_json|>",),
+                "nemochonk": (NEMO_CALLS,),
             }.get(self.call_format, (CALL_START,))
         ban_ids = []
         for marker in tool_openers:
@@ -8659,8 +8672,7 @@ class Service:
         tok = load_tokenizer(tpath)
         if tok is None:
             raise ValueError(f"{target['id']} cannot be loaded: its tokenizer is missing ({tpath})")
-        tpl = tpath / "chat_template.jinja"
-        return cfg, settings, tok, ChatTemplate(tpl if tpl.exists() else ROOT / "serve/chat_template.jinja")
+        return cfg, settings, tok, load_chat_template(tpath, tok)
 
     def _switch_to(self, target: dict) -> None:
         """The switch, run by the gate (serve/model_gate.py) while no request runs.  One model is in memory at a time:
@@ -8800,6 +8812,8 @@ class Service:
             return ["none", "high", "max"]
         if self.call_format == "inkling":
             return ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+        if self.call_format == "nemochonk":
+            return list(NEMOCHONK_EFFORTS)
         if self.qwen4:
             return ["none", "low", "medium", "high", "xhigh"]   # (medium is written as high: _render)
         return None
@@ -8810,6 +8824,8 @@ class Service:
             return "start"
         if self.call_format == "inkling":
             return "end"
+        if self.call_format == "nemochonk":
+            return "start"
         return "end" if (self.effort_end and self.call_format == "function") else "start"
 
     def reasoning_effort_info(self) -> dict:
@@ -8837,6 +8853,8 @@ class Service:
             else:
                 low = str(raw_default).strip().lower()
                 default_effort = "none" if low in ("off", "none") else low
+        elif self.call_format == "nemochonk":
+            default_effort = nemochonk_effort_level(raw_default, self.nemochonk_default_effort())
         elif self.qwen4:
             if raw_default in (None, ""):
                 default_effort = "high"
@@ -9124,7 +9142,8 @@ class Service:
         try:
             self.shared = clean_shared_defaults(
                 json.loads(Path(self.shared_path).read_text(encoding="utf-8")),
-                hy4=self.hy4, inkling=self.call_format == "inkling", qwen4=self.qwen4)
+                hy4=self.hy4, inkling=self.call_format == "inkling",
+                nemochonk=self.call_format == "nemochonk", qwen4=self.qwen4)
             if self.shared:
                 print("[strata] other apps use the settings: " +
                       ", ".join(f"{k}={v}" for k, v in self.shared.items()), flush=True)
@@ -9885,7 +9904,7 @@ class Service:
     def set_shared(self, defaults) -> dict:
         """The settings every client gets for what it leaves out; {} / None = clients use their own again."""
         self.shared = clean_shared_defaults(defaults, hy4=self.hy4, inkling=self.call_format == "inkling",
-                                            qwen4=self.qwen4)
+                                            nemochonk=self.call_format == "nemochonk", qwen4=self.qwen4)
         if self.shared_path:
             try:
                 if self.shared:
@@ -9905,6 +9924,10 @@ class Service:
     def inkling_default_effort(self):
         """Default Inkling 2 Mini reasoning_effort when neither request nor config sets one."""
         return inkling_default_effort(self.model, getattr(self.engine, "model_path", None))
+
+    def nemochonk_default_effort(self) -> str:
+        """Default NemoChonk reasoning_effort when neither request nor config sets one: low."""
+        return nemochonk_effort_level(self.effort_default(), NEMOCHONK_DEFAULT_EFFORT)
 
     @staticmethod
     def _explicitly_asked_thinking(req) -> bool:
@@ -10825,6 +10848,12 @@ class Service:
             raise ValueError("No messages provided.")
         if self.hy4:                                   # Hy4's template reads reasoning_effort no_think | high | max (serve/hy4_dialect.py)
             return self.template.render(messages, tools=tools, **hy4_dialect.template_kwargs(kwargs))
+        if self.call_format == "nemochonk":
+            if self.openai_tools and tools:
+                tools = [{"type": "function", "function": t} for t in tools]
+            kw = {**self.template_tokens,
+                  **nemochonk_template_kwargs(kwargs, default=self.nemochonk_default_effort())}
+            return self.template.render(messages, tools=tools, **kw)
         effort = kwargs.get("reasoning_effort")
         off = kwargs.get("enable_thinking") is False or str(effort or "").strip().lower() in ("off", "none")
         # said either way: Gemma's template thinks only when told to, the others unless told not to.  The config's
@@ -11316,6 +11345,9 @@ class Service:
               if effort_at_end else dict(kwargs))
         if self.call_format == "inkling":
             kw = inkling_template_kwargs(kwargs, default=self.inkling_default_effort())
+        elif self.call_format == "nemochonk":
+            kw = {**self.template_tokens,
+                  **nemochonk_template_kwargs(kwargs, default=self.nemochonk_default_effort())}
         elif self.hy4:
             kw = hy4_dialect.template_kwargs(kwargs)
         elif effort_at_end:
@@ -13182,7 +13214,7 @@ class Service:
                             else:
                                 text = closed_with(REASONING_WRAP_UP, parser.think_end,
                                                    compact=self.compact_think) + (force or "")
-                        elif self.call_format == "inkling":     # a block of its own: no blank line before it
+                        elif self.call_format in ("inkling", "nemochonk"):   # a block/tag of its own: no blank line before it
                             text = force
                         else:
                             text = "\n" * (2 - (len(tail) - len(tail.rstrip("\n")))) + force
@@ -16248,8 +16280,12 @@ def model_settings(cfg: dict, overrides: dict | None = None) -> dict:
         is_q4 = ("qwen4" in str(cfg.get("model_name") or "").lower()
                  or (poly_engine(cfg) and cfg.get("arch") == "qwen4exp")
                  or any("qwen4" in str(x).lower() for x in (cfg.get("args") or ())))
+        is_nem = ("nemochonk" in str(cfg.get("model_name") or "").lower()
+                  or (poly_engine(cfg) and cfg.get("arch") == "nemochonk")
+                  or any("nemochonk" in str(x).lower() for x in (cfg.get("args") or ())))
         effort = clean_shared_defaults({"reasoning_effort": cfg["reasoning_effort"]},
-                                       hy4=hy4_kind.is_hy4(cfg), inkling=is_ink, qwen4=is_q4).get("reasoning_effort")
+                                       hy4=hy4_kind.is_hy4(cfg), inkling=is_ink,
+                                       nemochonk=is_nem, qwen4=is_q4).get("reasoning_effort")
     mode = str(cfg.get("anthropic_thinking") or "model")   # #278: "on_request" = only when the request asks
     if mode not in ("model", "on_request"):
         raise ValueError(f"anthropic_thinking must be \"model\" or \"on_request\", not {mode!r}")
@@ -16343,6 +16379,26 @@ def load_tokenizer(tpath: Path):
         return None
     import strata_tokenizer as ST
     return ST.Tokenizer.from_dir(tpath)
+
+
+def load_chat_template(tpath: Path, tok=None) -> ChatTemplate:
+    """The chat template of a model's tokenizer directory.  NemoChonk's GGUF embeds a short text-only template: the
+    full Mistral/NemoChonk template with [AVAILABLE_TOOLS], [MODEL_SETTINGS] and [TOOL_RESULTS] ships beside the
+    server and is used whenever the tokenizer's own file is missing or is that short form."""
+    tpl = Path(tpath) / "chat_template.jinja"
+    pre = getattr(tok, "pre", "")
+    if pre == "tekken-num3":
+        text = ""
+        try:
+            if tpl.exists():
+                text = tpl.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            text = ""
+        if "[AVAILABLE_TOOLS]" not in text:
+            full = ROOT / "serve" / "nemochonk_chat_template.jinja"
+            if full.exists():
+                tpl = full
+    return ChatTemplate(tpl if tpl.exists() else ROOT / "serve/chat_template.jinja")
 
 
 def engine_exe(cfg: dict) -> str:
@@ -17031,8 +17087,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             cycle=getattr(a, "script_cycle", False),
             delay_s=getattr(a, "script_delay", 0.0) or 0.0), None, {}
     # the model's own chat template (exported with its tokenizer), else the original model's
-    tpl = tpath / "chat_template.jinja"
-    svc = Service(engine, tok, ChatTemplate(tpl if tpl.exists() else ROOT / "serve/chat_template.jinja"),
+    svc = Service(engine, tok, load_chat_template(tpath, tok),
                   model_name=default_model_name(cfg), vision=vision,
                   sampling_defaults=sampling_defaults,
                   fit_max_tokens=a.fit_max_tokens or (not a.no_fit_max_tokens and cfg.get("fit_max_tokens") is not False))
@@ -17043,6 +17098,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     if a.engine == "strata":                            # the model card's sampling when nothing else is said (see MODEL_CARD_SAMPLING)
         svc.model_arch = cfg.get("arch") or "qwen4exp"
         svc.set_family("hy4" if svc.hy4 else "inkling" if svc.call_format == "inkling"
+                       else "nemochonk" if svc.call_format == "nemochonk"
                        else "qwen4" if svc.qwen4 else None)
         if svc.hy4:
             svc._force_text = hy4_dialect.force_text
@@ -17207,7 +17263,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         svc.models_root = Path(a.config).resolve().parent   # the other models' configs are beside this one
     if a.config:                                        # the settings shared with other apps, from last time
         svc.shared_path = str(Path(a.config).with_suffix("")) + ".shared-settings.json"
-        svc.shared = load_shared_settings(svc.shared_path)      # #4933: one unknown key no longer clears the rest
+        svc.shared = load_shared_settings(svc.shared_path, hy4=svc.hy4, inkling=svc.call_format == "inkling",
+                                          nemochonk=svc.call_format == "nemochonk", qwen4=svc.qwen4)  # #4933: one unknown key no longer clears the rest
         if svc.shared:
             print("[strata] other apps use the settings: " +
                   ", ".join(f"{k}={v}" for k, v in svc.shared.items()), flush=True)

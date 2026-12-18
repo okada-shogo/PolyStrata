@@ -7,6 +7,7 @@ that says "this model writes XML calls" and the parser the server picks cannot d
     json  `<tool_call>` around a JSON object `{"name": ..., "arguments": {...}}` (Qwen3, Hermes)
     dsml  DeepSeek-V4's `<｜DSML｜...>` blocks
     hy4   Tencent Hy4-Flash's `<tool_calls:opensource>` / `<arg_key:opensource>` tagged tokens (serve/hy4_dialect.py translates them to the xml form)
+    nemochonk  Mistral/NemoChonk's `[TOOL_CALLS]NAME[ARGS]{json}` calls and `[THINK]...[/THINK]` reasoning
     none  the template has no tool section
     other the template documents tools in a form this module does not know
 """
@@ -27,6 +28,8 @@ def tool_format(source: str) -> str:
         return "dsml"
     if _HY4 in source:
         return "hy4"
+    if "[TOOL_CALLS]" in source and "[ARGS]" in source and "[THINK]" in source:
+        return "nemochonk"
     has_call = "<tool_call>" in source
     if has_call and _XML_OPEN.search(source) and "<parameter=" in source:
         return "xml"
