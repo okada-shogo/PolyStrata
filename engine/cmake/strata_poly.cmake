@@ -441,7 +441,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
     add_test(NAME poly_gdn_mma_test COMMAND poly_gdn_mma_test)
     set_tests_properties(poly_gdn_mma_test PROPERTIES SKIP_RETURN_CODE 77)
     # Optional model/state check; run by hand with an MTP GGUF and frozen prompt IDs.
-    add_executable(poly_gdn_mma_state_test src/poly/gdn_mma_state_test.cpp src/poly/engine.cpp src/poly/basinkv.cpp src/poly/expert_card.cpp src/poly/glm5next.cpp
+    add_executable(poly_gdn_mma_state_test src/poly/gdn_mma_state_test.cpp src/poly/engine.cpp src/poly/nemochonk.cpp src/poly/basinkv.cpp src/poly/expert_card.cpp src/poly/glm5next.cpp
                    src/poly/qwen35.cpp src/poly/gemma4.cpp src/poly/deepseek4.cpp src/poly/lfm2moe.cpp
                    src/poly/flint.cpp src/poly/kolibri1.cpp src/poly/laguna.cpp src/poly/qwen4.cpp src/poly/inkling2.cpp src/poly/inkling2_pictures.cpp src/poly/cpu_experts.cpp
                    src/core/conversation_memory.cpp)
@@ -451,7 +451,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
     _strata_poly_attach_stack(poly_gdn_mma_state_test)
   endif()
 
-  add_executable(strata-poly src/poly/main.cpp src/poly/grammar.cpp src/poly/engine.cpp src/poly/basinkv.cpp src/poly/expert_card.cpp src/poly/glm5next.cpp src/poly/qwen35.cpp
+  add_executable(strata-poly src/poly/main.cpp src/poly/grammar.cpp src/poly/engine.cpp src/poly/nemochonk.cpp src/poly/basinkv.cpp src/poly/expert_card.cpp src/poly/glm5next.cpp src/poly/qwen35.cpp
                             src/poly/gemma4.cpp src/poly/deepseek4.cpp src/poly/lfm2moe.cpp src/poly/flint.cpp
                             src/poly/kolibri1.cpp src/poly/laguna.cpp src/poly/qwen4.cpp src/poly/inkling2.cpp src/poly/inkling2_pictures.cpp src/poly/cpu_experts.cpp
                             src/poly/spill.cpp src/core/conversation_memory.cpp)
@@ -477,7 +477,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                                   Threads::Threads)
   # a read with the draft block repeats bit for bit; needs the model file, so it is run by hand:
   # poly_draft_race_test MODEL.gguf [RUNS] [LAYER_SPLIT]
-  add_executable(poly_draft_race_test src/poly/draft_race_test.cpp src/poly/engine.cpp src/poly/basinkv.cpp src/poly/expert_card.cpp src/poly/glm5next.cpp
+  add_executable(poly_draft_race_test src/poly/draft_race_test.cpp src/poly/engine.cpp src/poly/nemochonk.cpp src/poly/basinkv.cpp src/poly/expert_card.cpp src/poly/glm5next.cpp
                                       src/poly/qwen35.cpp src/poly/gemma4.cpp src/poly/deepseek4.cpp
                                       src/poly/lfm2moe.cpp src/poly/flint.cpp src/poly/kolibri1.cpp src/poly/laguna.cpp src/poly/qwen4.cpp src/poly/inkling2.cpp src/poly/inkling2_pictures.cpp
                                       src/poly/cpu_experts.cpp
@@ -490,7 +490,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   _strata_poly_attach_stack(poly_draft_race_test)
   # a layer split's greedy tokens, picked on the card and from the logits, against one card's; needs the model file,
   # so it is run by hand: poly_layer_split_picks_test MODEL.gguf [LAYER_SPLIT] [TOKENS]
-  add_executable(poly_layer_split_picks_test src/poly/layer_split_picks_test.cpp src/poly/engine.cpp src/poly/basinkv.cpp src/poly/expert_card.cpp src/poly/glm5next.cpp
+  add_executable(poly_layer_split_picks_test src/poly/layer_split_picks_test.cpp src/poly/engine.cpp src/poly/nemochonk.cpp src/poly/basinkv.cpp src/poly/expert_card.cpp src/poly/glm5next.cpp
                                              src/poly/qwen35.cpp src/poly/gemma4.cpp src/poly/deepseek4.cpp
                                              src/poly/lfm2moe.cpp src/poly/flint.cpp src/poly/kolibri1.cpp src/poly/laguna.cpp src/poly/qwen4.cpp src/poly/inkling2.cpp src/poly/inkling2_pictures.cpp
                                              src/poly/cpu_experts.cpp
@@ -503,7 +503,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   _strata_poly_attach_stack(poly_layer_split_picks_test)
   # the engine's logits for a list of tokens as raw floats, to compare two builds or settings; needs the model file,
   # so it is run by hand: poly_logits_dump MODEL.gguf --tokens ID,ID,... (its usage says the rest)
-  add_executable(poly_logits_dump src/poly/logits_dump.cpp src/poly/engine.cpp src/poly/basinkv.cpp src/poly/expert_card.cpp src/poly/glm5next.cpp
+  add_executable(poly_logits_dump src/poly/logits_dump.cpp src/poly/engine.cpp src/poly/nemochonk.cpp src/poly/basinkv.cpp src/poly/expert_card.cpp src/poly/glm5next.cpp
                                   src/poly/qwen35.cpp src/poly/gemma4.cpp src/poly/deepseek4.cpp
                                   src/poly/lfm2moe.cpp src/poly/flint.cpp src/poly/kolibri1.cpp src/poly/laguna.cpp src/poly/qwen4.cpp src/poly/inkling2.cpp src/poly/inkling2_pictures.cpp
                                   src/poly/cpu_experts.cpp

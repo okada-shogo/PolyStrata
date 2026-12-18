@@ -38,6 +38,12 @@ BACKENDS = {
     "inkling2_loop": "inkling2_loop",
     "inkling2": "inkling2_loop",   # Unsloth's top-level files: the same engine (inkling2.cpp)
 }
+# Recognised architectures whose strata-poly path is still a scaffold (engine/src/poly/nemochonk.cpp validates the
+# header and refuses to load).  The catalog names the backend but does not offer the model as runnable.
+SCAFFOLD = {
+    "nemochonk": "NemoChonk (architecture 'nemochonk') is recognised, but the strata-poly compute path is not "
+                 "implemented yet (metadata/tensor validation only)",
+}
 # a routed expert's tensors: they stay in the file and are held in VRAM as far as it has room
 EXPERT = re.compile(r"\.ffn_(gate|up|down|gate_up)_exps\.weight$")
 _seen: dict = {}   # (path, size, mtime) -> what the file says
@@ -69,7 +75,7 @@ def _gguf(path: Path) -> dict:
     parts = int(m.get("split.count") or 1)
     out = {
         "backend": BACKENDS.get(arch, arch or "unknown"),
-        "runnable": arch in BACKENDS,
+        "runnable": arch in BACKENDS and arch not in SCAFFOLD,
         "display_name": m.get("general.name") or m.get("general.basename"),
         "size_label": m.get("general.size_label"),
         "context_trained": m.get(arch + ".context_length"),
@@ -79,6 +85,7 @@ def _gguf(path: Path) -> dict:
         "mtp": bool(m.get(arch + ".nextn_predict_layers")),
         "dense_bytes": dense, "expert_bytes": experts, "parts": parts,
         "types": g.by_type(),
+        "problem": SCAFFOLD.get(arch),
     }
     _seen[key] = out
     return out
@@ -88,6 +95,14 @@ def _params(label) -> tuple[str | None, str | None]:
     """("35B", "3B") from a size label like "35B-A3B": all the parameters, and the ones a token uses."""
     m = re.match(r"^(\d+(?:\.\d+)?[BMK])(?:-A(\d+(?:\.\d+)?[BMK]))?", str(label or ""), re.I)
     return (m.group(1), m.group(2)) if m else (None, None)
+
+
+def _params_from_name(name) -> tuple[str | None, str | None]:
+    """("95B", "7B") from a model name like "NemoChonk Nano 95B A7B Preview", when general.size_label is not a size."""
+    text = str(name or "")
+    total = re.search(r"(?<![A-Za-z0-9.])(\d+(?:\.\d+)?[BMK])(?![A-Za-z0-9.])", text, re.I)
+    active = re.search(r"(?<![A-Za-z0-9])A(\d+(?:\.\d+)?[BMK])(?![A-Za-z0-9.])", text, re.I)
+    return (total.group(1) if total else None, active.group(1) if active else None)
 
 
 def _quant(name: str, types: dict) -> str | None:
@@ -149,6 +164,8 @@ def describe(config: Path) -> dict | None:
                 e["backend"] = g["backend"]
                 e["display_name"] = g["display_name"]
                 e["params_total"], e["params_active"] = _params(g["size_label"])
+                if not e["params_total"]:
+                    e["params_total"], e["params_active"] = _params_from_name(e["display_name"])
                 e["quantization"] = _quant(path.name, g["types"])
                 e["mtp"] = (e["mtp"] or g["mtp"]) and "--no-draft" not in args
                 if g["parts"] == 1:
@@ -158,7 +175,8 @@ def describe(config: Path) -> dict | None:
                     e["vram_gb"] = {"least": round(g["dense_bytes"] / 1e9 + 1.0, 1),
                                     "all": round((g["dense_bytes"] + g["expert_bytes"]) / 1e9 + 1.0, 1)}
                 if not g["runnable"]:
-                    e["status"], e["problem"] = "unavailable", f"no engine here runs a '{g['backend']}' model"
+                    e["status"], e["problem"] = "unavailable", g.get("problem") or \
+                        f"no engine here runs a '{g['backend']}' model"
     # the name setup gave it, else the file's own (a file's can be a converter's leftover), else the id
     e["display_name"] = cfg.get("display_name") or e["display_name"] or e["id"]
     return e

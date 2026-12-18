@@ -92,6 +92,24 @@ class Registry(unittest.TestCase):
         g = registry.find(registry.discover(self.root), "gemma")
         self.assertEqual((g["backend"], g["mtp"]), ("gemma4", False))
 
+    def test_nemochonk_is_recognised_but_marked_scaffold(self):
+        file = "NemoChonk-Nano-95B-A7B-Preview-IQ2_M.gguf"
+        cfg = install(self.root, "nemochonk", "nemochonk", file)
+        gguf(self.root / file, general__architecture="nemochonk",
+             general__name="NemoChonk Nano 95B A7B Preview", general__size_label="512x5.2B",
+             nemochonk__block_count=40, nemochonk__context_length=1048576,
+             nemochonk__expert_count=512, nemochonk__expert_used_count=10,
+             nemochonk__nextn_predict_layers=0)
+        registry._seen.clear()
+        entry = registry.describe(cfg)
+        self.assertEqual((entry["backend"], entry["status"], entry["quantization"], entry["params_total"],
+                          entry["params_active"]),
+                         ("nemochonk", "unavailable", "IQ2_M", "95B", "7B"))
+        self.assertIn("not implemented", entry["problem"])
+        g = registry._gguf(self.root / file)
+        self.assertEqual((g["layers"], g["experts"], g["experts_used"], g["context_trained"], g["runnable"]),
+                         (40, 512, 10, 1048576, False))
+
     def test_the_name_setup_gave_comes_before_the_files(self):
         cfg = self.root / "strata-gemma.json"
         cfg.write_text(json.dumps({**json.loads(cfg.read_text()), "display_name": "Gemma 4 26B-A4B UD-Q3_K_M"}))

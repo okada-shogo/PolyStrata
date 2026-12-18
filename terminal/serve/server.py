@@ -708,7 +708,7 @@ TURN_OPENERS = {"function": ("<|im_start|>",), "gemma": ("<|turn>",),
                 "inkling": ("<|message_system|>", "<|message_user|>", "<|message_tool|>", "<|message_model|>")}
 # A model whose turns are not its call format's: Laguna writes GLM's calls, and of its turn tags only <assistant> is
 # one token (<system>, <user> and <tool_response> are text)
-TURN_OPENERS_OF_PRE = {"laguna": ("<assistant>",)}
+TURN_OPENERS_OF_PRE = {"laguna": ("<assistant>",), "tekken-num3": ("[INST]",)}
 WARM_MIN_TOKENS = 2048           # a shorter prompt start is quick to read again: not kept
 BEFORE_LOAD_TIMEOUT_S = 120.0  # #1997: how long the before_load command may run (the config's before_load_timeout_s)
 PIN_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")

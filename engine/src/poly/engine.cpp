@@ -37,6 +37,7 @@
 #include "wide_mmvq.hpp"
 #endif
 #include "mmq.hpp"
+#include "nemochonk.hpp"
 #include "qwen35.hpp"
 #include "runtime.hpp"
 #include "strata/kernels/cvec.hpp"
@@ -5013,6 +5014,7 @@ std::unique_ptr<Engine> Engine::open(const Options& given) {
         if (name == "lfm2moe") return std::make_unique<Lfm2Moe>();
         if (name == "flint") return std::make_unique<Flint>();
         if (name == "kolibri1") return std::make_unique<Kolibri1>();
+        if (name == "nemochonk") return std::make_unique<Nemochonk>();
         if (inkling) return std::make_unique<Inkling2>();
         if (qwen4) return std::make_unique<Qwen4>();
 #if !defined(STRATA_GPU_METAL)
