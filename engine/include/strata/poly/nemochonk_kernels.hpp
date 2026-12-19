@@ -18,6 +18,9 @@ void hc_static_read(const float* r, const float* w, float* tmp, const float* nor
 /// Static hyper-connection write, in place on r: r[dst] = sum_src mix[src + hc*dst] * r[src] + write[dst] * update.
 void hc_static_write(const float* update, const float* write_w, const float* mix, float* r, int n_embd, int rows,
                      int hc, void* stream);
+/// hc_static_write(update_a + update_b, ...) in one kernel (update_a written in place by axpy then read again before).
+void hc_static_write2(const float* update_a, const float* update_b, const float* write_w, const float* mix, float* r,
+                      int n_embd, int rows, int hc, void* stream);
 
 /// Two hyper-connection reads of the same r in one pass (outA = rms(sum_h wA[h]*r[h], normA), outB likewise):
 /// one read of the three streams instead of two.
@@ -96,5 +99,12 @@ void nemochonk_ecard_sum_rows(float* partial, const float* down, const int32_t* 
 /// out[t*width + c] += partial[t*width + c] + sum_k, tok_use[t*used + k] >= ec_rows of tok_w[...] * down[...].
 void nemochonk_moe_sum_add_ecard(const float* down, const int32_t* tok_use, const float* tok_w, const float* partial,
                                  float* out, int tokens, int used, int width, int ec_rows, void* stream);
+/// Copies the single-up batch metadata from mapped pinned host buffers to device buffers in one kernel launch.
+void nemochonk_copy_batch_meta(int32_t* d_bounds, int n_bounds, int32_t* d_from, int n_from, int32_t* d_tok_use,
+                               float* d_tok_w, int n_sum_ent, int32_t* d_sum_tok, int32_t* d_sum_off, int n_sum_tok,
+                               int n_sum_off, int64_t* d_at_up, int64_t* d_at_dn, int n_at,
+                               const int32_t* h_bounds, const int32_t* h_from, const int32_t* h_tok_use,
+                               const float* h_tok_w, const int32_t* h_sum_tok, const int32_t* h_sum_off,
+                               const int64_t* h_at_up, const int64_t* h_at_dn, void* stream);
 
 }  // namespace strata::poly

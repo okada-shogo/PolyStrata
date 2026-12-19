@@ -134,6 +134,34 @@ __global__ void hc_static_write_v4_kernel(const float* __restrict__ update, cons
     }
 }
 
+__global__ void hc_static_write2_v4_kernel(const float* __restrict__ update_a, const float* __restrict__ update_b,
+                                           const float* __restrict__ write_w, const float* __restrict__ mix,
+                                           float* __restrict__ r, int n_embd, int rows, int hc) {
+    const int n4 = n_embd >> 2;
+    const int i = (blockIdx.x * blockDim.x + threadIdx.x) << 2;
+    const int row = blockIdx.y;
+    if ((i >> 2) >= n4 || row >= rows) return;
+    float* const rp = r + ((size_t) row * hc) * n_embd + i;
+    float4 in[8];
+    for (int s = 0; s < hc; ++s) in[s] = *reinterpret_cast<const float4*>(rp + (size_t) s * n_embd);
+    const float4 ua = *reinterpret_cast<const float4*>(update_a + (size_t) row * n_embd + i);
+    const float4 ub = *reinterpret_cast<const float4*>(update_b + (size_t) row * n_embd + i);
+    const float4 u = make_float4(ua.x + ub.x, ua.y + ub.y, ua.z + ub.z, ua.w + ub.w);
+    for (int dst = 0; dst < hc; ++dst) {
+        const float wd = write_w[dst];
+        float4 v = make_float4(wd * u.x, wd * u.y, wd * u.z, wd * u.w);
+        for (int src = 0; src < hc; ++src) {
+            const float m = mix[src + hc * dst];
+            const float4 a = in[src];
+            v.x += m * a.x;
+            v.y += m * a.y;
+            v.z += m * a.z;
+            v.w += m * a.w;
+        }
+        *reinterpret_cast<float4*>(rp + (size_t) dst * n_embd) = v;
+    }
+}
+
 __global__ void hc_static_read2_kernel(const float* __restrict__ r, const float* __restrict__ wa,
                                        const float* __restrict__ wb, const float* __restrict__ na,
                                        const float* __restrict__ nb, float* __restrict__ oa, float* __restrict__ ob,
@@ -409,19 +437,18 @@ __device__ __forceinline__ float gdp_rec_row_load(const float* __restrict__ qn, 
 // float4, warps 4-6 load v/gate/beta/decay; every compute thread reads two float4 per vector instead of eight
 // scalar LDS.  Two shared buffers, one __syncthreads per row, next-row loads issued before the current row's
 // serial update chain.
-__global__ void __launch_bounds__(256) gdp_rec_shared_kernel(const float* __restrict__ qn,
-                                                             const float* __restrict__ kn,
-                                                             const float* __restrict__ vn,
-                                                             const float* __restrict__ beta_sig,
-                                                             const float* __restrict__ decay_in,
-                                                             const float* __restrict__ gate_proj,
-                                                             float* __restrict__ rec_state,
-                                                             float* __restrict__ out, int rows, int heads) {
-    constexpr int D = 128, V = 64, UPD = 3, CB = 16, VSTRIDE = 12;
-    constexpr int QOFF = 0, KOFF = 16 * VSTRIDE, VOFF = KOFF + 3 * 16 * VSTRIDE, BOFF = VOFF + 48,
-                  DECOFF = BOFF + 3, GOFF = DECOFF + 1, ROWF = GOFF + 16;
+__global__ void __launch_bounds__(64) gdp_rec_shared_kernel(const float* __restrict__ qn, const float* __restrict__ kn,
+                                                   const float* __restrict__ vn,
+                                                   const float* __restrict__ beta_sig,
+                                                   const float* __restrict__ decay_in,
+                                                   const float* __restrict__ gate_proj,
+                                                   float* __restrict__ rec_state, float* __restrict__ out,
+                                                   int rows, int heads) {
+    constexpr int D = 128, V = 64, UPD = 3, CB = 4, VSTRIDE = 12;
+    constexpr int QOFF = 0, KOFF = 16 * VSTRIDE, VOFF = KOFF + 3 * 16 * VSTRIDE, BOFF = VOFF + 3 * 4,
+                  DECOFF = BOFF + 3, ROWF = (DECOFF + 1 + 3) & ~3;
     __shared__ __align__(16) float sbuf[2][ROWF];
-    const int head = blockIdx.x >> 2, cblk = blockIdx.x & 3;
+    const int head = blockIdx.x >> 4, cblk = blockIdx.x & 15;
     if (head >= heads) return;
     const int tid = threadIdx.x;
     const int warp = tid >> 5, lane = tid & 31;
@@ -442,11 +469,11 @@ __global__ void __launch_bounds__(256) gdp_rec_shared_kernel(const float* __rest
             const float4 k0 = *reinterpret_cast<const float4*>(kp);
             const float4 k1 = *reinterpret_cast<const float4*>(kp + 4);
             const float kk[8] = {k0.x, k0.y, k0.z, k0.w, k1.x, k1.y, k1.z, k1.w};
-            const float d0 = st[0] * kk[0] + st[1] * kk[1] + st[2] * kk[2] + st[3] * kk[3];
-            const float d1 = st[4] * kk[4] + st[5] * kk[5] + st[6] * kk[6] + st[7] * kk[7];
+            const float d0 = st[0]*kk[0] + st[1]*kk[1] + st[2]*kk[2] + st[3]*kk[3];
+            const float d1 = st[4]*kk[4] + st[5]*kk[5] + st[6]*kk[6] + st[7]*kk[7];
             const float kv = group16_sum(d0 + d1);
             const float decay = u == 0 ? dec : 1.0f;
-            const float sv = sb[VOFF + u * 16 + col_local];
+            const float sv = sb[VOFF + u * 4 + col_local];
             const float bsu = sb[BOFF + u];
             const float delta = (sv - decay * kv) * bsu;
 #pragma unroll
@@ -455,80 +482,76 @@ __global__ void __launch_bounds__(256) gdp_rec_shared_kernel(const float* __rest
         const float* qp = sb + QOFF + part * VSTRIDE;
         const float4 q0 = *reinterpret_cast<const float4*>(qp);
         const float4 q1 = *reinterpret_cast<const float4*>(qp + 4);
-        const float e0 = st[0] * q0.x + st[1] * q0.y + st[2] * q0.z + st[3] * q0.w;
-        const float e1 = st[4] * q1.x + st[5] * q1.y + st[6] * q1.z + st[7] * q1.w;
+        const float e0 = st[0]*q0.x + st[1]*q0.y + st[2]*q0.z + st[3]*q0.w;
+        const float e1 = st[4]*q1.x + st[5]*q1.y + st[6]*q1.z + st[7]*q1.w;
         const float dotq = group16_sum(e0 + e1);
         if (part == 0) {
             const float raw = dotq * scale;
-            out[(size_t) row * gate_width + head * V + col] = raw * silu(sb[GOFF + col_local]);
+            const float gv = gate_proj[(size_t) row * gate_width + head * V + col];
+            out[(size_t) row * gate_width + head * V + col] = raw * silu(gv);
         }
     };
-    float4 c4a{}, c4b{};
+    float4 a0{}, a1{}, b0{}, b1{};
     float csa = 0.f, csb = 0.f;
-    auto issue = [&](int row, float4& c4, float& cs) {
+    auto issue = [&](int row, float4& c40, float4& c41, float& cs) {
         if (row >= rows) return;
         if (warp == 0) {
-            c4 = reinterpret_cast<const float4*>(qn + (size_t) row * q_width + head * 128)[lane];
-        } else if (warp >= 1 && warp <= 3) {
-            const int u = warp - 1;
-            c4 = reinterpret_cast<const float4*>(kn + (size_t) row * k_width + (size_t) u * q_width + head * 128)[lane];
-        } else if (warp == 4) {
-            const int u = lane >> 4, cc = lane & 15;
-            cs = vn[(size_t) row * v_width + (size_t) u * heads * 64 + head * 64 + cblk * 16 + cc];
-        } else if (warp == 5) {
-            if (lane < 16)
-                cs = vn[(size_t) row * v_width + (size_t) 2 * heads * 64 + head * 64 + cblk * 16 + lane];
-            else
-                cs = gate_proj[(size_t) row * gate_width + head * 64 + cblk * 16 + (lane - 16)];
-        } else if (warp == 6) {
-            if (lane < 3) cs = beta_sig[((size_t) row * heads + head) * 3 + lane];
-            else if (lane == 3) cs = decay_in[(size_t) row * heads + head];
+            c40 = reinterpret_cast<const float4*>(qn + (size_t) row * q_width + head * 128)[lane];
+            c41 = reinterpret_cast<const float4*>(kn + (size_t) row * k_width + head * 128)[lane];
+            if (lane < 12) {
+                const int u = lane >> 2, cc = lane & 3;
+                cs = vn[(size_t) row * v_width + (size_t) u * heads * 64 + head * 64 + cblk * 4 + cc];
+            } else if (lane < 15) {
+                cs = beta_sig[((size_t) row * heads + head) * 3 + (lane - 12)];
+            } else if (lane == 15) {
+                cs = decay_in[(size_t) row * heads + head];
+            }
+        } else {
+            const int u = warp;
+            c40 = reinterpret_cast<const float4*>(kn + (size_t) row * k_width + (size_t) u * q_width + head * 128)[lane];
+            c41 = reinterpret_cast<const float4*>(kn + (size_t) row * k_width + (size_t) (u + 1) * q_width + head * 128)[lane];
         }
     };
-    auto store = [&](int slot, const float4& c4, float cs) {
+    auto store_trans = [&](float* dst, const float4& c4) {
+        const float vals[4] = {c4.x, c4.y, c4.z, c4.w};
+        const int d0 = lane * 4;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int d = d0 + i;
+            dst[(d & 15) * VSTRIDE + (d >> 4)] = vals[i];
+        }
+    };
+    auto store = [&](int slot, const float4& c40, const float4& c41, float cs) {
         float* sb = &sbuf[slot][0];
         if (warp == 0) {
-            const int d0 = lane * 4;
-            const float vals[4] = {c4.x, c4.y, c4.z, c4.w};
-#pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                const int d = d0 + i;
-                sb[QOFF + (d & 15) * VSTRIDE + (d >> 4)] = vals[i];
+            store_trans(sb + QOFF, c40);
+            store_trans(sb + KOFF, c41);
+            if (lane < 12) {
+                const int u = lane >> 2, cc = lane & 3;
+                sb[VOFF + u * 4 + cc] = cs;
+            } else if (lane < 15) {
+                sb[BOFF + (lane - 12)] = cs;
+            } else if (lane == 15) {
+                sb[DECOFF] = cs;
             }
-        } else if (warp >= 1 && warp <= 3) {
-            const int u = warp - 1;
-            const int d0 = lane * 4;
-            const float vals[4] = {c4.x, c4.y, c4.z, c4.w};
-            float* kb = sb + KOFF + u * 16 * VSTRIDE;
-#pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                const int d = d0 + i;
-                kb[(d & 15) * VSTRIDE + (d >> 4)] = vals[i];
-            }
-        } else if (warp == 4) {
-            const int u = lane >> 4, cc = lane & 15;
-            sb[VOFF + u * 16 + cc] = cs;
-        } else if (warp == 5) {
-            if (lane < 16) sb[VOFF + 2 * 16 + lane] = cs;
-            else sb[GOFF + (lane - 16)] = cs;
-        } else if (warp == 6) {
-            if (lane < 3) sb[BOFF + lane] = cs;
-            else if (lane == 3) sb[DECOFF] = cs;
+        } else {
+            store_trans(sb + KOFF + 16 * VSTRIDE, c40);
+            store_trans(sb + KOFF + 32 * VSTRIDE, c41);
         }
     };
-    issue(0, c4a, csa);
-    store(0, c4a, csa);
+    issue(0, a0, a1, csa);
+    store(0, a0, a1, csa);
     __syncthreads();
-    if (rows > 1) issue(1, c4a, csa);
+    if (rows > 1) issue(1, a0, a1, csa);
     for (int row = 0; row < rows; row += 2) {
-        issue(row + 2, c4b, csb);
+        issue(row + 2, b0, b1, csb);
         compute_row(sbuf[0], row);
-        if (row + 1 < rows) store(1, c4a, csa);
+        if (row + 1 < rows) store(1, a0, a1, csa);
         __syncthreads();
         if (row + 1 >= rows) break;
-        issue(row + 3, c4a, csa);
+        issue(row + 3, a0, a1, csa);
         compute_row(sbuf[1], row + 1);
-        if (row + 2 < rows) store(0, c4b, csb);
+        if (row + 2 < rows) store(0, b0, b1, csb);
         __syncthreads();
     }
 #pragma unroll
@@ -1427,27 +1450,27 @@ __device__ __forceinline__ uint32_t attn_pack_half2(__half lo, __half hi) {
 #endif
 
 struct NemochonkAttnOnlineShared {
-    __half q[16][256];       // 8192 B
-    __half kv[32][256];      // 16384 B: K tile
-    __half vv[32][256];      // 16384 B: V tile (loaded together with K)
-    float part[4][16][32];   // 8192 B: K-quarter partial scores [quarter][head][key]
-    __half ph[16][32];       // 1024 B: exp(s - running max) as half for P * V
-    float sm[16];            // running max per head
-    float sl[16];            // running sum of exp(s - max) per head
-    float alpha[16];         // per-head rescale of the running output accumulator
+    static constexpr int QLD = 264, KVLD = 264, PLD = 36, PHLD = 40;
+    __half q[16][QLD];
+    __half kv[32][KVLD];
+    float part[2][16][PLD];
+    __half ph[16][PHLD];
+    float sm[16];
+    float sl[16];
+    float alpha[16];
 };
 
 // Single-pass online-softmax attention for one query token (16 query heads, one KV head, dim 256): K and V of a
-// 32-key tile are loaded once together, QK runs through the 4-way K-split WMMA partials, and the P * V product
-// accumulates into raw m16n8k16 fragments whose row layout is explicit, so the running output can be rescaled by
-// each head's alpha before the tile's product is added.  Compared with the two-pass kernel this removes the second
-// K load and the recomputed QK product.  Works for both selected-key rows and causal rows.
+// 32-key tile share one padded shared buffer (V is loaded while the softmax runs), QK runs as explicit m16n8k16
+// products split over two K halves, and the P * V product accumulates into raw m16n8k16 fragments whose row layout
+// is explicit so the running output can be rescaled by each head's alpha before the tile's product is added.
+// Padded shared strides and the smaller partial buffer keep the block under 32 KB (3 blocks per SM).  Works for
+// both selected-key rows and causal rows.
 __global__ void __launch_bounds__(256) nemochonk_attend_online_kernel(
     const float* __restrict__ q, const uint16_t* __restrict__ kc, const uint16_t* __restrict__ vc,
     const int32_t* __restrict__ sel, const int32_t* __restrict__ sel_n, int sel_stride, int64_t pos, int rows,
     float* __restrict__ out, float scale) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    using namespace nvcuda;
     extern __shared__ __align__(16) unsigned char smem_raw[];
     NemochonkAttnOnlineShared& sh = *reinterpret_cast<NemochonkAttnOnlineShared*>(smem_raw);
     const int t = blockIdx.x;
@@ -1469,20 +1492,28 @@ __global__ void __launch_bounds__(256) nemochonk_attend_online_kernel(
         sh.sl[tid] = 0.f;
     }
     __syncthreads();
-    const int qk_kt = wid >> 2, qk_kq = wid & 3;
-    wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> aq;
-    wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> bk;
-    wmma::fragment<wmma::accumulator, 16, 16, 16, float> sacc;
+    const int qk_kh = wid >> 2, qk_nt = wid & 3;
+    const int qkey = qk_nt * 8 + gid;
+    float qacc[4] = {0.f, 0.f, 0.f, 0.f};
     auto compute_qk = [&]() {
-        wmma::fill_fragment(sacc, 0.f);
+        qacc[0] = qacc[1] = qacc[2] = qacc[3] = 0.f;
 #pragma unroll
-        for (int ks = 0; ks < 4; ++ks) {
-            const int kdim = qk_kq * 64 + ks * 16;
-            wmma::load_matrix_sync(aq, &sh.q[0][kdim], 256);
-            wmma::load_matrix_sync(bk, &sh.kv[qk_kt * 16][kdim], 256);
-            wmma::mma_sync(sacc, aq, bk, sacc);
+        for (int kk = 0; kk < 8; ++kk) {
+            const int kb = qk_kh * 128 + kk * 16;
+            uint32_t a[4], b0, b1;
+            a[0] = *reinterpret_cast<const uint32_t*>(&sh.q[gid][kb + 2 * tig]);
+            a[1] = *reinterpret_cast<const uint32_t*>(&sh.q[gid + 8][kb + 2 * tig]);
+            a[2] = *reinterpret_cast<const uint32_t*>(&sh.q[gid][kb + 8 + 2 * tig]);
+            a[3] = *reinterpret_cast<const uint32_t*>(&sh.q[gid + 8][kb + 8 + 2 * tig]);
+            b0 = *reinterpret_cast<const uint32_t*>(&sh.kv[qkey][kb + 2 * tig]);
+            b1 = *reinterpret_cast<const uint32_t*>(&sh.kv[qkey][kb + 8 + 2 * tig]);
+            attn_mma16816(qacc, a, b0, b1);
         }
-        wmma::store_matrix_sync(&sh.part[qk_kq][0][qk_kt * 16], sacc, 32, wmma::mem_row_major);
+        const int kc0 = qk_nt * 8 + 2 * tig;
+        sh.part[qk_kh][gid][kc0] = qacc[0];
+        sh.part[qk_kh][gid][kc0 + 1] = qacc[1];
+        sh.part[qk_kh][gid + 8][kc0] = qacc[2];
+        sh.part[qk_kh][gid + 8][kc0 + 1] = qacc[3];
     };
     const int dt0 = wid * 4;
     float acc[4][4];
@@ -1496,22 +1527,42 @@ __global__ void __launch_bounds__(256) nemochonk_attend_online_kernel(
             const int kk = e >> 5, c = e & 31;
             const int j = tile0 + kk;
             const int key = key_at(j < nkeys ? j : maxkey);
-            reinterpret_cast<uint4*>(&sh.kv[kk][0])[c] =
-                *(reinterpret_cast<const uint4*>(kc + (size_t) key * 256) + c);
-            reinterpret_cast<uint4*>(&sh.vv[kk][0])[c] =
-                *(reinterpret_cast<const uint4*>(vc + (size_t) key * 256) + c);
+            const uint4* sk = reinterpret_cast<const uint4*>(kc + (size_t) key * 256) + c;
+            void* dk = &sh.kv[kk][0] + c * 8;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"((unsigned)__cvta_generic_to_shared(dk)), "l"(sk) : "memory");
+#else
+            *reinterpret_cast<uint4*>(dk) = *sk;
+#endif
         }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        asm volatile("cp.async.commit_group;\ncp.async.wait_group 0;\n" ::: "memory");
+#endif
         __syncthreads();
         compute_qk();
         __syncthreads();
+        for (int e = tid; e < 1024; e += 256) {
+            const int kk = e >> 5, c = e & 31;
+            const int j = tile0 + kk;
+            const int key = key_at(j < nkeys ? j : maxkey);
+            const uint4* sv = reinterpret_cast<const uint4*>(vc + (size_t) key * 256) + c;
+            void* dv = &sh.kv[kk][0] + c * 8;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"((unsigned)__cvta_generic_to_shared(dv)), "l"(sv) : "memory");
+#else
+            *reinterpret_cast<uint4*>(dv) = *sv;
+#endif
+        }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        asm volatile("cp.async.commit_group;\n" ::: "memory");
+#endif
         const int tkeys = nkeys - tile0 < 32 ? nkeys - tile0 : 32;
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
             const int h = wid * 2 + i;
             float s = -INFINITY;
             if (lane < tkeys) {
-                s = (sh.part[0][h][lane] + sh.part[1][h][lane] + sh.part[2][h][lane] + sh.part[3][h][lane]) *
-                    scale;
+                s = (sh.part[0][h][lane] + sh.part[1][h][lane]) * scale;
             }
             const float tm = attn_warp_max(s);
             const float m_old = sh.sm[h];
@@ -1526,6 +1577,9 @@ __global__ void __launch_bounds__(256) nemochonk_attend_online_kernel(
                 sh.sl[h] = sh.sl[h] * alpha + ps;
             }
         }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+#endif
         __syncthreads();
         const float a0 = sh.alpha[gid], a1 = sh.alpha[gid + 8];
 #pragma unroll
@@ -1547,9 +1601,9 @@ __global__ void __launch_bounds__(256) nemochonk_attend_online_kernel(
             for (int i = 0; i < 4; ++i) {
                 const int dt = dt0 + i;
                 const int dim = dt * 8 + gid;
-                const uint32_t b0 = attn_pack_half2(sh.vv[k0 + 2 * tig][dim], sh.vv[k0 + 2 * tig + 1][dim]);
+                const uint32_t b0 = attn_pack_half2(sh.kv[k0 + 2 * tig][dim], sh.kv[k0 + 2 * tig + 1][dim]);
                 const uint32_t b1 =
-                    attn_pack_half2(sh.vv[k0 + 2 * tig + 8][dim], sh.vv[k0 + 2 * tig + 9][dim]);
+                    attn_pack_half2(sh.kv[k0 + 2 * tig + 8][dim], sh.kv[k0 + 2 * tig + 9][dim]);
                 attn_mma16816(acc[i], a, b0, b1);
             }
         }
@@ -1978,10 +2032,31 @@ __global__ void moe_add_mapped_kernel(float* __restrict__ dst, const float* __re
     for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) dst[i] += src[i];
 }
 
+__global__ void moe_add_mapped4_kernel(float* __restrict__ dst, const float* __restrict__ src, int64_t n4) {
+    const int64_t stride = (int64_t) gridDim.x * blockDim.x;
+    float4* const d = reinterpret_cast<float4*>(dst);
+    const float4* const s = reinterpret_cast<const float4*>(src);
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += stride) {
+        float4 a = d[i];
+        const float4 b = s[i];
+        a.x += b.x;
+        a.y += b.y;
+        a.z += b.z;
+        a.w += b.w;
+        d[i] = a;
+    }
+}
+
 void nemochonk_moe_add_mapped(float* dst, const float* src_mapped_host, int64_t n, void* stream) {
     if (n <= 0) return;
-    const int blocks = (int) std::min<int64_t>(2048, (n + 255) / 256);
-    moe_add_mapped_kernel<<<blocks, 256, 0, cs(stream)>>>(dst, src_mapped_host, n);
+    if ((n & 3) == 0 && ((uintptr_t) dst & 15) == 0 && ((uintptr_t) src_mapped_host & 15) == 0) {
+        const int64_t n4 = n >> 2;
+        const int blocks = (int) std::min<int64_t>(2048, (n4 + 255) / 256);
+        moe_add_mapped4_kernel<<<blocks, 256, 0, cs(stream)>>>(dst, src_mapped_host, n4);
+    } else {
+        const int blocks = (int) std::min<int64_t>(2048, (n + 255) / 256);
+        moe_add_mapped_kernel<<<blocks, 256, 0, cs(stream)>>>(dst, src_mapped_host, n);
+    }
     ck("nemochonk_moe_add_mapped");
 }
 
@@ -1999,10 +2074,45 @@ __global__ void moe_sum_add_csr_kernel(const float* __restrict__ down, const int
     }
 }
 
+__global__ void moe_sum_add_csr4_kernel(const float* __restrict__ down, const int32_t* __restrict__ tok_ids,
+                                        const int32_t* __restrict__ offs, const int32_t* __restrict__ ent_row,
+                                        const float* __restrict__ ent_w, float* __restrict__ out, int width4) {
+    const int idx = blockIdx.x;
+    const int col = threadIdx.x;
+    if (col >= width4) return;
+    const int t = tok_ids[idx];
+    const int e0 = offs[idx], e1 = offs[idx + 1];
+    float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
+    for (int e = e0; e < e1; ++e) {
+        const float w = ent_w[e];
+        const float4 v = reinterpret_cast<const float4*>(down + (size_t) ent_row[e] * (size_t) width4 * 4)[col];
+        acc.x += w * v.x;
+        acc.y += w * v.y;
+        acc.z += w * v.z;
+        acc.w += w * v.w;
+    }
+    float4* const op = reinterpret_cast<float4*>(out + (size_t) t * (size_t) width4 * 4);
+    float4 o = op[col];
+    o.x += acc.x;
+    o.y += acc.y;
+    o.z += acc.z;
+    o.w += acc.w;
+    op[col] = o;
+}
+
 void nemochonk_moe_sum_add_csr(const float* down, const int32_t* tok_ids, const int32_t* offs,
                                const int32_t* ent_row, const float* ent_w, float* out, int ntokens, int width,
                                void* stream) {
     if (ntokens <= 0 || width <= 0) return;
+    if ((width & 3) == 0 && ((uintptr_t) down & 15) == 0 && ((uintptr_t) out & 15) == 0 && width / 4 <= 1024) {
+        const int w4 = width / 4;
+        const int threads = w4 < 256 ? w4 : 256;
+        if (w4 <= threads) {
+            moe_sum_add_csr4_kernel<<<ntokens, threads, 0, cs(stream)>>>(down, tok_ids, offs, ent_row, ent_w, out, w4);
+            ck("nemochonk_moe_sum_add_csr");
+            return;
+        }
+    }
     moe_sum_add_csr_kernel<<<ntokens, 256, 0, cs(stream)>>>(down, tok_ids, offs, ent_row, ent_w, out, width);
     ck("nemochonk_moe_sum_add_csr");
 }
@@ -2185,6 +2295,18 @@ void hc_static_write(const float* update, const float* write_w, const float* mix
     ck("hc_static_write");
 }
 
+void hc_static_write2(const float* update_a, const float* update_b, const float* write_w, const float* mix, float* r,
+                      int n_embd, int rows, int hc, void* stream) {
+    if (rows <= 0) return;
+    if ((n_embd & 3) == 0 && hc <= 8) {
+        hc_static_write2_v4_kernel<<<dim3((n_embd / 4 + 255) / 256, rows), 256, 0, cs(stream)>>>(
+            update_a, update_b, write_w, mix, r, n_embd, rows, hc);
+    } else {
+        throw std::runtime_error("hc_static_write2: n_embd must be a multiple of 4 and hc <= 8");
+    }
+    ck("hc_static_write2");
+}
+
 void gdp_layer(const float* q_proj, const float* k_proj, const float* v_proj, const float* alpha,
                const float* beta, const float* conv_w, const float* a, const float* dt_b, const float* gate_proj,
                const float* ssm_norm, float* qn, float* kn, float* vn, float* beta_sig, float* decay,
@@ -2238,8 +2360,8 @@ void gdp_layer(const float* q_proj, const float* k_proj, const float* v_proj, co
     ck("gdp_state");
     if (gdp_trace) cudaEventRecord(tev[2], s);
     if (gdp_rec_smem)
-        gdp_rec_shared_kernel<<<heads * 4, 256, 0, s>>>(qn, kn, vn, beta_sig, decay, gate_proj, rec_state, out, rows,
-                                                         heads);
+        gdp_rec_shared_kernel<<<heads * 16, 64, 0, s>>>(qn, kn, vn, beta_sig, decay, gate_proj, rec_state, out, rows,
+                                                          heads);
     else if (gdp_rec32)
         gdp_rec_warp_kernel<<<heads * 8, 256, 0, s>>>(qn, kn, vn, beta_sig, decay, gate_proj, rec_state, out, rows,
                                                        heads);
@@ -2479,6 +2601,47 @@ void nemochonk_set_i32_pair(int32_t* dst, int32_t a, int32_t b, void* stream) {
     if (!dst) throw std::invalid_argument("nemochonk_set_i32_pair: null dst");
     set_i32_pair_kernel<<<1, 1, 0, cs(stream)>>>(dst, a, b);
     ck("nemochonk_set_i32_pair");
+}
+
+
+// Copies the whole single-up batch metadata (bounds/from/token rows/sum CSR/expert offsets) from mapped pinned host
+// buffers into device buffers in one launch, so the metadata never waits behind the weight-upload copy stream.
+__global__ void copy_batch_meta_kernel(int32_t* __restrict__ db, int nb, int32_t* __restrict__ df, int nf,
+                                       int32_t* __restrict__ du, float* __restrict__ dw, int nsw,
+                                       int32_t* __restrict__ dst, int32_t* __restrict__ dso, int nst, int nso,
+                                       int64_t* __restrict__ dau, int64_t* __restrict__ dad, int nat,
+                                       const int32_t* __restrict__ hb, const int32_t* __restrict__ hf,
+                                       const int32_t* __restrict__ hu, const float* __restrict__ hw,
+                                       const int32_t* __restrict__ hst, const int32_t* __restrict__ hso,
+                                       const int64_t* __restrict__ hau, const int64_t* __restrict__ had) {
+    const int stride = gridDim.x * blockDim.x;
+    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    for (int i = tid; i < nb; i += stride) db[i] = hb[i];
+    for (int i = tid; i < nf; i += stride) df[i] = hf[i];
+    for (int i = tid; i < nsw; i += stride) {
+        du[i] = hu[i];
+        dw[i] = hw[i];
+    }
+    for (int i = tid; i < nst; i += stride) dst[i] = hst[i];
+    for (int i = tid; i < nso; i += stride) dso[i] = hso[i];
+    for (int i = tid; i < nat; i += stride) {
+        dau[i] = hau[i];
+        dad[i] = had[i];
+    }
+}
+
+void nemochonk_copy_batch_meta(int32_t* d_bounds, int n_bounds, int32_t* d_from, int n_from, int32_t* d_tok_use,
+                               float* d_tok_w, int n_sum_ent, int32_t* d_sum_tok, int32_t* d_sum_off, int n_sum_tok,
+                               int n_sum_off, int64_t* d_at_up, int64_t* d_at_dn, int n_at,
+                               const int32_t* h_bounds, const int32_t* h_from, const int32_t* h_tok_use,
+                               const float* h_tok_w, const int32_t* h_sum_tok, const int32_t* h_sum_off,
+                               const int64_t* h_at_up, const int64_t* h_at_dn, void* stream) {
+    if (n_bounds <= 0 && n_from <= 0 && n_sum_ent <= 0 && n_sum_tok <= 0 && n_sum_off <= 0 && n_at <= 0) return;
+    copy_batch_meta_kernel<<<64, 256, 0, cs(stream)>>>(d_bounds, n_bounds, d_from, n_from, d_tok_use, d_tok_w,
+                                                       n_sum_ent, d_sum_tok, d_sum_off, n_sum_tok, n_sum_off, d_at_up,
+                                                       d_at_dn, n_at, h_bounds, h_from, h_tok_use, h_tok_w, h_sum_tok,
+                                                       h_sum_off, h_at_up, h_at_dn);
+    ck("nemochonk_copy_batch_meta");
 }
 
 }  // namespace strata::poly

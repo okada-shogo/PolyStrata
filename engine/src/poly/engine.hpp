@@ -2520,6 +2520,7 @@ protected:
     // device scratch: a layer's input streams, one stream, the normed input, the attention's and the FFN's output
     float *r_ = nullptr, *cur_ = nullptr, *xn_ = nullptr, *ao_ = nullptr, *fo_ = nullptr;
     float* arch_shared_out_ = nullptr;   ///< architecture's scratch shared-expert output (NemoChonk), set in assign_scratch
+    bool su_batch_active() const { return su_batch_read_; }
     float* wf_ = nullptr;      ///< the largest BF16 matrix as floats: lin() multiplies a prompt batch by cuBLAS
     size_t bf16_max_ = 0;      ///< that matrix's values
     std::vector<Dev> mats_;    ///< the quantized matrices upload() put in VRAM, lin()'s (alloc() makes room for them)
@@ -3162,6 +3163,8 @@ private:
     int su_copy_seq_ = 0, su_gpu_seq_ = 0, su_copy_emitted_ = 0;
     struct SuBatchCopy {
         int il, g0, g1;
+        const uint8_t* mir_up = nullptr;
+        const uint8_t* mir_down = nullptr;
     };
     std::vector<SuBatchCopy> su_batch_plan_;
     void* su_batch_ec_ready_ev_ = nullptr;
@@ -3174,6 +3177,11 @@ private:
     void* su_batch_ec_xq_ = nullptr;
     size_t su_batch_ec_xq_bytes_ = 0;
     size_t su_batch_ec_xq_chunk_stride_ = 0;
+    void* su_meta_host_ = nullptr;
+    void* su_meta_hdev_ = nullptr;
+    size_t su_meta_host_bytes_ = 0;
+    std::vector<int64_t> su_b_at_up_, su_b_at_dn_;
+    std::vector<int32_t> su_b_sum_tok_, su_b_sum_off_;
     void* su_batch_bounds_dev_ = nullptr;
     void* su_batch_from_dev_ = nullptr;
     void* su_batch_tok_use_dev_ = nullptr;

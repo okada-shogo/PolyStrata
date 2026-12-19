@@ -513,7 +513,7 @@ void Nemochonk::layer_head(Layer& L, int il, int n) {
         float* const ry[2] = {xn_, rl_};
         lin_multi(rw, ry, 2, routed_x_, n);
         router_precomputed_ = true;
-        kernels::native_quantize_q8_1(xn_, xq_, moe_latent_ * n, 1, st_);
+        if (!su_batch_active()) kernels::native_quantize_q8_1(xn_, xq_, moe_latent_ * n, 1, st_);
         moe_router(L, n);
         router_precomputed_ = false;
     }
@@ -554,10 +554,11 @@ void Nemochonk::moe_shared(const Layer& L, int il, int n) {
     (void) il;
     NemoTrace& T = ntr();
     T.mark(21, st_);
-    ck(cudaMemsetAsync(fo_, 0, (size_t) n * moe_latent_ * sizeof(float), cs(st_)), "moe sum");
+    if (!su_batch_active())
+        ck(cudaMemsetAsync(fo_, 0, (size_t) n * moe_latent_ * sizeof(float), cs(st_)), "moe sum");
     lin(L.sh_up, shared_x_, g_, n);
     relu2_clamp_rows(g_, h_, n_ff_shexp_, n, config_.relu_clamp, st_);
-    lin(L.sh_down, h_, shared_out_, n);
+    lin(L.sh_down, h_, arch_shared_out_, n);
     T.mark(22, st_);
 }
 
@@ -570,9 +571,8 @@ void Nemochonk::layer_tail(Layer& L, int il, int n) {
     T.mark(8, st_);
     lin(B.latent_up, latent_normed_, fo_, n);
     T.mark(9, st_);
-    axpy(shared_out_, 1.f, fo_, n * n_embd_, true, st_);
+    hc_static_write2(fo_, arch_shared_out_, fp(B.hc_ffn_write), fp(B.hc_ffn_mix), r_, n_embd_, n, hyper_, st_);
     T.mark(10, st_);
-    hc_static_write(fo_, fp(B.hc_ffn_write), fp(B.hc_ffn_mix), r_, n_embd_, n, hyper_, st_);
     T.mark(11, st_);
     if (T.on) {
         T.wait(11);

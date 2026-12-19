@@ -98,5 +98,27 @@ bool gemm_iq_i8_grouped(int ty, const void* W, size_t mat_bytes, int n_out, int 
         default: return false;
     }
 }
+
+bool gemm_iq_i8_grouped_relu2q(int ty, const void* W, size_t mat_bytes, int n_out, int K, const void* xq, int64_t in_rows,
+                               const int32_t* bounds, int n_mats, int max_rows, void* xq_out, int64_t out_rows, float clamp,
+                               void* stream, const int32_t* from, const int64_t* at) {
+    if (ty != 22) return false;   // IQ2_S, the single-up expert format NemoChonk uses for every up matrix
+    if (!gemm_iq_i8_takes(ty, K) || !W || !xq || !xq_out || n_out <= 0 || (n_out & 63) != 0 || n_mats <= 0 ||
+        max_rows <= 0 || in_rows <= 0 || out_rows <= 0 || (K & 31) != 0)
+        return false;
+    const I8mCard card = i8m_card();
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    const size_t row_bytes = iq_row_bytes(ty, K);
+    const uint8_t* const X = (const uint8_t*) xq;
+    const float* const XD = (const float*) (X + (size_t) in_rows * (size_t) K);
+    const float* const XS = XD + (size_t) in_rows * (size_t) (K / 32);
+    uint8_t* const XQO = (uint8_t*) xq_out;
+    float* const DO = (float*) (XQO + (size_t) out_rows * (size_t) n_out);
+    float* const DSO = DO + (size_t) out_rows * (size_t) (n_out / 32);
+    return i8m_launch_type<22, true>(card, dev, (cudaStream_t) stream, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K,
+                                     X, XD, XS, bounds, n_mats, max_rows, nullptr, from, (const long long*) at, nullptr, 0,
+                                     XQO, DO, DSO, clamp);
+}
 }  // namespace strata::kernels
 #endif

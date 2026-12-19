@@ -533,13 +533,23 @@ __global__ void __launch_bounds__(I8M_NT) i8m_quantize4_kernel(const float* __re
     }
 }
 
-template <int T, int NJ, int WR, bool RAW>
+// The NemoChonk single-up activation applied in the up GEMM epilogue: clamp*tanh(v/clamp), relu, square
+// (identical expression to neo_relu2_clamp in nemochonk_kernels.cu) before the 32-value block quantisation.
+__device__ __forceinline__ float i8m_relu2_clamp(float v, float clamp) {
+    if (clamp > 0.f) v = clamp * tanhf(v / clamp);
+    if (v < 0.f) v = 0.f;
+    return v * v;
+}
+
+template <int T, int NJ, int WR, bool RAW, bool RELUQ = false>
 __global__ void __launch_bounds__(i8m_threads(T, NJ, WR)) i8m_kernel(const uint8_t* __restrict__ W, size_t mat_bytes, size_t row_bytes,
                                                                   int n_out, int K,
                                                     const uint8_t* __restrict__ X, const float* __restrict__ XD,
                                                     const float* __restrict__ XS, const int32_t* __restrict__ bounds, int ch_per_e,
                                                     const int32_t* __restrict__ ids, const int32_t* __restrict__ from,
-                                                    const long long* __restrict__ at, float* __restrict__ Y, long long ldy) {
+                                                    const long long* __restrict__ at, float* __restrict__ Y, long long ldy,
+                                                    uint8_t* __restrict__ XQO, float* __restrict__ DO,
+                                                    float* __restrict__ DSO, float clamp) {
 #if (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750) || I8M_HIP   // (a pass for an older card compiles this empty: the host asks i8m_arch_kernel / i8m_card first)
     using SM = I8mSmem<T, NJ, WR, RAW>;
     constexpr int MT = SM::MT, LDS = SM::LDS, LDB = SM::LDB, XQ = SM::XQ, XSTR = SM::XSTR;
@@ -1292,6 +1302,64 @@ __global__ void __launch_bounds__(i8m_threads(T, NJ, WR)) i8m_kernel(const uint8
         multiply();
     }
 
+    if constexpr (RELUQ) {
+#if !I8M_WMMA && !I8M_DOT4
+        static_assert(NA == 1 && WR == 64, "the relu2/quantise epilogue needs the 64-row one-tile tile");
+        // Each block owns 64 consecutive output columns of a row's 4096 -> two whole 32-value quant blocks; the
+        // clamped values go through shared so a group of 8 lanes quantises each 32-value block exactly as
+        // gemm_iq_i8_quantize / nemochonk_quantize_relu2_clamp does (no float output ever reaches global memory).
+        __syncthreads();
+        float* const vals = (float*) smem;   // [MT][64], reusing the stage buffers after the K loop
+        const int i0w = (warp % RG) * 16;
+        const int jpw = warp / RG;
+#pragma unroll
+        for (int n = 0; n < NJW; ++n) {
+            const int j0 = 8 * (CG * n + jpw);
+#pragma unroll
+            for (int l = 0; l < 2; ++l) {
+                const int m = j0 + 2 * tg + l;
+                vals[m * 64 + i0w + g] = i8m_relu2_clamp(acc[0][n][l], clamp);
+                vals[m * 64 + i0w + g + 8] = i8m_relu2_clamp(acc[0][n][2 + l], clamp);
+            }
+        }
+        __syncthreads();
+        const int nblk = n_out >> 5;
+        const int blk0 = n0 >> 5;
+        const int lane8 = tid & 7;
+        const int ngrp = NT >> 3;
+        const int total_groups = MT * 2;
+        for (int gg = 0; gg < total_groups; gg += ngrp) {
+            const int gidx = gg + (tid >> 3);
+            const int row_l = gidx >> 1;
+            const int b = gidx & 1;
+            const int id = s_id[row_l];
+            const float4 v = *reinterpret_cast<const float4*>(&vals[row_l * 64 + b * 32 + lane8 * 4]);
+            float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+#pragma unroll
+            for (int o = 4; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+            const float d_inv = 127.0f / amax;
+            const int c0 = amax == 0.0f ? 0 : (int) roundf(v.x * d_inv);
+            const int c1 = amax == 0.0f ? 0 : (int) roundf(v.y * d_inv);
+            const int c2 = amax == 0.0f ? 0 : (int) roundf(v.z * d_inv);
+            const int c3 = amax == 0.0f ? 0 : (int) roundf(v.w * d_inv);
+            int sum = c0 + c1 + c2 + c3;
+#pragma unroll
+            for (int o = 4; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+            if (id >= 0) {
+                uint32_t* const qrow = reinterpret_cast<uint32_t*>(XQO + (size_t) id * (size_t) n_out);
+                qrow[(n0 >> 2) + b * 8 + lane8] = (uint32_t) (c0 & 255) | ((uint32_t) (c1 & 255) << 8) |
+                                                  ((uint32_t) (c2 & 255) << 16) | ((uint32_t) (c3 & 255) << 24);
+                if (lane8 == 0) {
+                    const float scale = amax == 0.0f ? 0.0f : 1.0f / d_inv;
+                    const int bi = blk0 + b;
+                    DO[(size_t) id * (size_t) nblk + bi] = scale;
+                    DSO[(size_t) id * (size_t) nblk + bi] = scale * (float) sum;
+                }
+            }
+        }
+        return;
+#endif
+    }
     // a thread holds weight rows i0 + 16 a + g and 8 more for activation rows j0 + 2 tg and j0 + 2 tg + 1
 #pragma unroll
     for (int n = 0; n < NJW; ++n) {
@@ -1399,18 +1467,19 @@ I8mCard i8m_card() {
 #endif
 }
 
-template <int T, int NJ, int WR, bool RAW>
+template <int T, int NJ, int WR, bool RAW, bool RELUQ = false>
 bool i8m_launch(int dev, dim3 grid, cudaStream_t s, const uint8_t* W, size_t mat_bytes, size_t row_bytes, int n_out, int K,
                 const uint8_t* X, const float* XD, const float* XS, const int32_t* bounds, int ch, const int32_t* ids,
-                const int32_t* from, const long long* at, float* Y, long long ldy) {
+                const int32_t* from, const long long* at, float* Y, long long ldy,
+                uint8_t* XQO = nullptr, float* DO = nullptr, float* DSO = nullptr, float clamp = 0.f) {
     constexpr size_t bytes = I8mSmem<T, NJ, WR, RAW>::bytes;
     static bool attr[64];   // the attribute belongs to a card (see gemm_iq_f16_grouped)
     if (!attr[dev]) {
-        (void) cudaFuncSetAttribute(i8m_kernel<T, NJ, WR, RAW>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) bytes);
+        (void) cudaFuncSetAttribute(i8m_kernel<T, NJ, WR, RAW, RELUQ>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) bytes);
         attr[dev] = true;
     }
-    i8m_kernel<T, NJ, WR, RAW><<<grid, i8m_threads(T, NJ, WR), bytes, s>>>(W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, ch,
-                                                                       ids, from, at, Y, ldy);
+    i8m_kernel<T, NJ, WR, RAW, RELUQ><<<grid, i8m_threads(T, NJ, WR), bytes, s>>>(W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, ch,
+                                                                       ids, from, at, Y, ldy, XQO, DO, DSO, clamp);
     return cudaGetLastError() == cudaSuccess;
 }
 
@@ -1432,10 +1501,11 @@ size_t i8m_tile_bytes(int nj, int wr, bool raw) {
 }
 
 // the tile as wide in activation rows as the launch's rows need, of what the card has the shared memory for
-template <int T>
+template <int T, bool RELUQ = false>
 bool i8m_launch_type(const I8mCard& card, int dev, cudaStream_t s, const uint8_t* W, size_t mat_bytes, size_t row_bytes, int n_out, int K,
                      const uint8_t* X, const float* XD, const float* XS, const int32_t* bounds, int n_mats, int max_rows,
-                     const int32_t* ids, const int32_t* from, const long long* at, float* Y, long long ldy) {
+                     const int32_t* ids, const int32_t* from, const long long* at, float* Y, long long ldy,
+                     uint8_t* XQO = nullptr, float* DO = nullptr, float* DSO = nullptr, float clamp = 0.f) {
     int nj = max_rows <= 16 ? 1 : max_rows <= 32 ? 2 : max_rows <= 64 ? 4 : 8;
     if (const char* nj_env = std::getenv("STRATA_I8M_NJ"); nj_env && *nj_env) {
         const int want = std::atoi(nj_env);
@@ -1459,24 +1529,31 @@ bool i8m_launch_type(const I8mCard& card, int dev, cudaStream_t s, const uint8_t
                      per_sm(i8m_tile_bytes<T>(nj, wr, true)) >= per_sm(i8m_tile_bytes<T>(nj, wr, false));
     while (nj > 1 && i8m_tile_bytes<T>(nj, wr, raw) > card.shared) nj /= 2;
     if (i8m_tile_bytes<T>(nj, wr, raw) > card.shared) return false;
+    if constexpr (RELUQ) {
+        if (wr != 64 || i8m_tiles_a(T, nj, wr) != 1 || (n_out & 63) != 0 || (K & 31) != 0) return false;
+    }
     const long long ch = (max_rows + 16 * nj - 1) / (16 * nj), gy = (long long) n_mats * ch;
     // More blocks than the grid's y side holds (65,535): the matrices in runs of launches.  A row's product does not
     // depend on its launch, and the bounds are rows of the whole xq, so each run takes its matrices' bounds and places.
     if (gy > 65535) {
         const int per = (int) (65535 / ch);
         for (int m0 = 0; m0 < n_mats; m0 += per)
-            if (!i8m_launch_type<T>(card, dev, s, at ? W : W + (size_t) m0 * mat_bytes, mat_bytes, row_bytes, n_out, K, X, XD, XS,
-                                    bounds + m0, n_mats - m0 < per ? n_mats - m0 : per, max_rows, ids, from, at ? at + m0 : nullptr, Y, ldy))
+            if (!i8m_launch_type<T, RELUQ>(card, dev, s, at ? W : W + (size_t) m0 * mat_bytes, mat_bytes, row_bytes, n_out, K, X, XD, XS,
+                                    bounds + m0, n_mats - m0 < per ? n_mats - m0 : per, max_rows, ids, from, at ? at + m0 : nullptr, Y, ldy,
+                                    XQO, DO, DSO, clamp))
                 return false;
         return true;
     }
     const dim3 grid((unsigned) ((n_out + wr - 1) / wr), (unsigned) gy);
 #define STRATA_I8M_GO(NJ_, WR_) \
-    if (nj == NJ_ && wr == WR_) \
-        return raw ? i8m_launch<T, NJ_, WR_, kRaw>(dev, grid, s, W, mat_bytes, row_bytes, n_out, K, X, XD, XS, \
-                                                                     bounds, (int) ch, ids, from, at, Y, ldy) \
-                   : i8m_launch<T, NJ_, WR_, false>(dev, grid, s, W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, (int) ch, \
-                                                    ids, from, at, Y, ldy);
+    if (nj == NJ_ && wr == WR_) { \
+        if constexpr (!RELUQ || WR_ == 64) { \
+            return raw ? i8m_launch<T, NJ_, WR_, kRaw, RELUQ>(dev, grid, s, W, mat_bytes, row_bytes, n_out, K, X, XD, XS, \
+                                                                         bounds, (int) ch, ids, from, at, Y, ldy, XQO, DO, DSO, clamp) \
+                       : i8m_launch<T, NJ_, WR_, false, RELUQ>(dev, grid, s, W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, (int) ch, \
+                                                        ids, from, at, Y, ldy, XQO, DO, DSO, clamp); \
+        } else return false; \
+    }
     STRATA_I8M_TILES(STRATA_I8M_GO)
 #undef STRATA_I8M_GO
     return false;

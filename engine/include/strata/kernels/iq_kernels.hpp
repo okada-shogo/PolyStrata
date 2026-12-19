@@ -226,6 +226,13 @@ void gemm_iq_i8_quantize(const float* x, const int32_t* ids, int64_t ld, int64_t
 bool gemm_iq_i8_grouped(int ty, const void* W, size_t mat_bytes, int n_out, int K, const void* xq, int64_t total_rows,
                         const int32_t* bounds, int n_mats, int max_rows, const int32_t* ids, float* Y, int64_t ldy, void* stream,
                         const int32_t* from = nullptr, const int64_t* at = nullptr);
+/// NemoChonk's single-up expert matrix (IQ2_S) with its relu^2 clamp and the activation's int8 quantisation fused in
+/// the epilogue: row i's products (to row bounds[e]+.../ids, as gemm_iq_i8_grouped) are clamped and quantised in
+/// place into xq_out (out_rows rows: [codes][scales][scale*sum], as gemm_iq_i8_quantize writes them) with clamp
+/// applied; no float output.  n_out % 64 == 0.  false: not launched (caller uses the float path).
+bool gemm_iq_i8_grouped_relu2q(int ty, const void* W, size_t mat_bytes, int n_out, int K, const void* xq, int64_t in_rows,
+                               const int32_t* bounds, int n_mats, int max_rows, void* xq_out, int64_t out_rows, float clamp,
+                               void* stream, const int32_t* from = nullptr, const int64_t* at = nullptr);
 void iq_set_old_kernels(bool old);
 bool iq_old_kernels();
 
