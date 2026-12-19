@@ -86,6 +86,10 @@ void nemochonk_moe_sum_add(const float* down, const int32_t* tok_use, const floa
 void nemochonk_moe_sum_add_range(const float* down, const int32_t* tok_use, const float* tok_w, float* out, int tokens,
                                  int used, int width, int rowbase, int nrows, void* stream);
 void nemochonk_moe_add_mapped(float* dst, const float* src_mapped_host, int64_t n, void* stream);
+/// Token embeddings from mapped pinned Q8_0 rows (row = n_embd/32 blocks of 34 bytes) straight into device residual
+/// rows [rows][streams][n_embd], each stream the same dequantised value (scale applied).
+void nemochonk_embed_q8_rows(const uint8_t* rows_mapped_host, float* out, int rows, int n_embd, int streams,
+                             float scale, void* stream);
 void nemochonk_moe_sum_add_csr(const float* down, const int32_t* tok_ids, const int32_t* offs,
                                const int32_t* ent_row, const float* ent_w, float* out, int ntokens, int width,
                                void* stream);

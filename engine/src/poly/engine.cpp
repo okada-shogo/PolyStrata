@@ -14100,6 +14100,7 @@ bool Engine::su_batch_prepare_read(int all_tokens) {
     (void) all_tokens;
     return false;
 #else
+    const double prep_t0 = su_at();
     const auto bfail = [&](const char* why, long long a = 0, long long b = 0, long long c = 0) {
         if (su_trace_on()) std::fprintf(stderr, "SUTRACE_BATCH_FAIL %s a=%lld b=%lld c=%lld\n", why, a, b, c);
         return false;
@@ -14437,6 +14438,8 @@ bool Engine::su_batch_prepare_read(int all_tokens) {
                      double(shared_bytes) / 1048576.0, double(fo_bytes) / 1048576.0, double(ecxq_bytes) / 1048576.0,
                      double(bounds_bytes + from_bytes + tok_use_bytes + tok_w_bytes) / 1048576.0,
                      double(total_extra) / 1048576.0, double(ws_bytes) / 1048576.0);
+    if (su_trace_on())
+        std::fprintf(stderr, "SUTRACE_BATCH_PREP ms=%.1f\n", su_at() - prep_t0);
     return true;
 #endif
 }
@@ -14475,8 +14478,8 @@ void Engine::su_batch_release() {
     }
     if (su_prof_on() && !su_prof_recs.empty()) {
         if (!btr) (void) cudaStreamSynchronize(cs(st_));
-        double psum[8] = {};
-        int pcnt[8] = {};
+        double psum[10] = {};
+        int pcnt[10] = {};
         for (const SuProfRec& r : su_prof_recs) {
             float ms = 0.f;
             if (cudaEventElapsedTime(&ms, su_prof_ev[r.s], su_prof_ev[r.e]) == cudaSuccess) {
@@ -14486,9 +14489,9 @@ void Engine::su_batch_release() {
         }
         std::fprintf(stderr,
                      "SUTRACE_BPROF_TOTAL layers=%d plan=%.1f meta=%.1f upq=%.1f(%d) down=%.1f(%d) sum=%.1f(%d) "
-                     "ready=%.1f(%d) ecwait=%.1f add=%.1f\n",
+                     "ready=%.1f(%d) ecwait=%.1f add=%.1f head=%.1f(%d) sharedroute=%.1f(%d)\n",
                      su_prof_layers, su_prof_plan_ms, psum[0], psum[1], pcnt[1], psum[2], pcnt[2], psum[3], pcnt[3],
-                     psum[4], pcnt[4], psum[5], psum[6]);
+                     psum[4], pcnt[4], psum[5], psum[6], psum[7], pcnt[7], psum[8], pcnt[8]);
         su_prof_recs.clear();
         su_prof_n = 0;
         su_prof_plan_ms = 0;
@@ -14814,7 +14817,9 @@ void Engine::su_batch_layer(Layer& L, int il, int n_packs, float* r0, float* d_r
         xn_ = (float*) ((uint8_t*) su_batch_all_x_ + (size_t) call.at * (size_t) e_in * sizeof(float));
         arch_shared_out_ =
             (float*) ((uint8_t*) su_batch_all_shared_ + (size_t) call.at * (size_t) n_embd_ * sizeof(float));
+        const int p_head = pstart();
         layer_head(L, il, call.m);
+        pend(p_head, 7);
         if (dbg_bl) {
             cudaEventRecord(dbge1, cs(st_));
             cudaEventSynchronize(dbge1);
@@ -14824,6 +14829,7 @@ void Engine::su_batch_layer(Layer& L, int il, int n_packs, float* r0, float* d_r
             std::fprintf(stderr, "SUTRACE_BL_HEAD il=%d p=%d gpu_ms=%.2f\n", il, p, ms);
         }
         const double u1 = su_at();
+        const int p_shared = pstart();
         ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
         moe_shared(L, il, call.m);
         if (dbg_bl) {
@@ -14859,6 +14865,7 @@ void Engine::su_batch_layer(Layer& L, int il, int n_packs, float* r0, float* d_r
             ec_cur_t1 = call.at + call.m;
             ec_cur_rows += pack_rows;
         }
+        pend(p_shared, 8);
         const double u5 = su_at();
         pa_head += u1 - u0;
         pa_shared += u2 - u1;
@@ -26612,29 +26619,69 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         }
         ck(cudaEventRecord((cudaEvent_t) ev_in_[p % 2], cs(rs_)), "read");
     };
-    for (int p = 0; p < n_packs; ++p) {
-        const Pack& pk = packs_[(size_t) p];
-        float* const rows = host ? home(p) : h_r_;
-        for (int c = pk.first; c < pk.first + pk.n; ++c) {
-            const Call& call = calls_[(size_t) c];
-            float* const at = rows + (size_t) (call.at - pk.at) * r_row;
-            if (pass_)
-                std::memcpy(at, pass_ + (size_t) (pos0 + call.at - pass_at_) * r_row, (size_t) call.m * r_bytes);
-            if (!pass_) {
-                if (call.seq != bound_) hold(call.seq);   // its pictures, none for a co-read
-                embed_rows(call.tok, call.pos, call.m, at);
+    bool fast_embed = false;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    if (host && dev_res && !pass_ && tok_type_ == 8 && tok_embd_ && images_.empty() && (n_embd_ % 32) == 0 &&
+        tok_row_ == (size_t) (n_embd_ / 32) * 34) {
+        bool ok_all = true;
+        size_t seen = 0;
+        for (const Call& call : calls_) {
+            if (call.at < 0 || call.at + call.m > all) {
+                ok_all = false;
+                break;
             }
+            for (int t = 0; t < call.m; ++t)
+                if (call.tok[t] < 0 || call.tok[t] >= n_vocab_) {
+                    ok_all = false;
+                    break;
+                }
+            if (!ok_all) break;
+            seen += (size_t) call.m;
         }
-        if (host) continue;
-        ck(cudaMemcpyAsync(half(p), h_r_, (size_t) pk.m * r_bytes, cudaMemcpyHostToDevice, cs(st_)), "embed");
-        sync_st("embed");   // h_r_ is filled again
+        if (ok_all && seen == (size_t) all) {
+            const size_t need = (size_t) all * tok_row_;
+            if (embed_stage_bytes_ < need) {
+                if (embed_stage_host_) hfree(embed_stage_host_);
+                embed_stage_host_ = hmalloc(need, "embed q8 staging", true);
+                ck(cudaHostGetDevicePointer(&embed_stage_hdev_, embed_stage_host_, 0), "embed q8 staging view");
+                embed_stage_bytes_ = need;
+            }
+            uint8_t* const stg = (uint8_t*) embed_stage_host_;
+            for (const Call& call : calls_)
+                for (int t = 0; t < call.m; ++t)
+                    std::memcpy(stg + (size_t) (call.at + t) * tok_row_,
+                                tok_embd_ + (size_t) call.tok[t] * tok_row_, tok_row_);
+            nemochonk_embed_q8_rows((const uint8_t*) embed_stage_hdev_, d_res, all, n_embd_, streams(), embed_scale(),
+                                    st_);
+            fast_embed = true;
+        }
     }
+#endif
+    if (!fast_embed)
+        for (int p = 0; p < n_packs; ++p) {
+            const Pack& pk = packs_[(size_t) p];
+            float* const rows = host ? home(p) : h_r_;
+            for (int c = pk.first; c < pk.first + pk.n; ++c) {
+                const Call& call = calls_[(size_t) c];
+                float* const at = rows + (size_t) (call.at - pk.at) * r_row;
+                if (pass_)
+                    std::memcpy(at, pass_ + (size_t) (pos0 + call.at - pass_at_) * r_row, (size_t) call.m * r_bytes);
+                if (!pass_) {
+                    if (call.seq != bound_) hold(call.seq);   // its pictures, none for a co-read
+                    embed_rows(call.tok, call.pos, call.m, at);
+                }
+            }
+            if (host) continue;
+            ck(cudaMemcpyAsync(half(p), h_r_, (size_t) pk.m * r_bytes, cudaMemcpyHostToDevice, cs(st_)), "embed");
+            sync_st("embed");   // h_r_ is filled again
+        }
     if (bound_ != lead) hold(lead);
     if (uma_res) {
         std::atomic_thread_fence(std::memory_order_release);
     } else if (host && dev_res) {
-        ck(cudaMemcpyAsync(d_res, h_res_buf_.ptr, (size_t) all * r_bytes, cudaMemcpyHostToDevice, cs(st_)),
-           "prompt rows");
+        if (!fast_embed)
+            ck(cudaMemcpyAsync(d_res, h_res_buf_.ptr, (size_t) all * r_bytes, cudaMemcpyHostToDevice, cs(st_)),
+               "prompt rows");
     } else if (host) {
         fetch(0);
         fetch(1);

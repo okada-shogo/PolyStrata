@@ -2026,6 +2026,33 @@ void nemochonk_moe_sum_add_range(const float* down, const int32_t* tok_use, cons
     ck("nemochonk_moe_sum_add_range");
 }
 
+// Dequantises Q8_0 token embeddings from mapped pinned host rows and writes all residual streams directly into
+// device residual rows (replaces the CPU dequantise + 3-stream host copy + 180 MB H2D copy of a long prompt).
+__global__ void __launch_bounds__(256) embed_q8_rows_kernel(const uint8_t* __restrict__ rows, float* __restrict__ out,
+                                                            int rows_n, int n_embd, int streams, float scale) {
+    const int t = blockIdx.x;
+    if (t >= rows_n) return;
+    const int nb = n_embd >> 5;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const uint8_t* const row = rows + (size_t) t * (size_t) nb * 34;
+    for (int b = warp; b < nb; b += 8) {
+        const uint8_t* const blk = row + (size_t) b * 34;
+        const float d = __half2float(*reinterpret_cast<const __half*>(blk));
+        const int q = (int) (int8_t) blk[2 + lane];
+        float v = d * (float) q;
+        v *= scale;
+        const size_t base = (size_t) b * 32 + (size_t) lane;
+        for (int s = 0; s < streams; ++s) out[((size_t) t * (size_t) streams + (size_t) s) * (size_t) n_embd + base] = v;
+    }
+}
+
+void nemochonk_embed_q8_rows(const uint8_t* rows_mapped_host, float* out, int rows, int n_embd, int streams,
+                             float scale, void* stream) {
+    if (rows <= 0 || n_embd <= 0 || streams <= 0) return;
+    embed_q8_rows_kernel<<<rows, 256, 0, cs(stream)>>>(rows_mapped_host, out, rows, n_embd, streams, scale);
+    ck("nemochonk_embed_q8_rows");
+}
+
 // Adds a partial sum that another card wrote into mapped pinned host memory (zero-copy read: no copy engine work).
 __global__ void moe_add_mapped_kernel(float* __restrict__ dst, const float* __restrict__ src, int64_t n) {
     const int64_t stride = (int64_t) gridDim.x * blockDim.x;

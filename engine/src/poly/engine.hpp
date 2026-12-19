@@ -3180,6 +3180,9 @@ private:
     void* su_meta_host_ = nullptr;
     void* su_meta_hdev_ = nullptr;
     size_t su_meta_host_bytes_ = 0;
+    void* embed_stage_host_ = nullptr;
+    void* embed_stage_hdev_ = nullptr;
+    size_t embed_stage_bytes_ = 0;
     std::vector<int64_t> su_b_at_up_, su_b_at_dn_;
     std::vector<int32_t> su_b_sum_tok_, su_b_sum_off_;
     void* su_batch_bounds_dev_ = nullptr;

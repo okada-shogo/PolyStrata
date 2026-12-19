@@ -577,8 +577,8 @@ gemm_cpasync_kernel(const STRATA_GRID_CONST CpArgs p) {
             cp_wait<0>();
             __syncthreads();
         }
-        const bool fast_tile = (BT == 64 && BR == 64) && full_kt == p.k_tiles && (full_kt % 2) == 0 &&
-                               tok0 + BT <= p.ntok && row0 + BR <= seg.rows;
+        const bool fast_tile = ((BT == 64 && BR == 64) || (BT == 128 && BR == 128)) && full_kt == p.k_tiles &&
+                               (full_kt % 2) == 0 && tok0 + BT <= p.ntok && row0 + BR <= seg.rows;
         if (fast_tile) {
             constexpr int AIT = (BT * 8) / NT;
             constexpr int WIT = (BR * 8) / NT;
