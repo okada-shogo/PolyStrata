@@ -66,5 +66,12 @@ void nemochonk_set_i32_pair(int32_t* dst, int32_t a, int32_t b, void* stream);
 /// (single-up prompt experts: weighted sum of an expert's down projection per token).
 void nemochonk_moe_sum_add(const float* down, const int32_t* tok_use, const float* tok_w, float* out, int tokens,
                            int used, int width, void* stream);
+/// Per-token partial sums of the second card's expert rows (rows [0, ec_rows) of the grouped order):
+/// partial[t*width + c] = sum_k, tok_use[t*used + k] < ec_rows of tok_w[...] * down[row*width + c].
+void nemochonk_ecard_sum_rows(float* partial, const float* down, const int32_t* tok_use, const float* tok_w, int tokens,
+                              int used, int width, int ec_rows, void* stream);
+/// out[t*width + c] += partial[t*width + c] + sum_k, tok_use[t*used + k] >= ec_rows of tok_w[...] * down[...].
+void nemochonk_moe_sum_add_ecard(const float* down, const int32_t* tok_use, const float* tok_w, const float* partial,
+                                 float* out, int tokens, int used, int width, int ec_rows, void* stream);
 
 }  // namespace strata::poly

@@ -64,10 +64,12 @@ public:
     bool prompt_ensure(int max_rows, int max_tokens, int ein, int eout, int nff);
     /// Runs one chunk's ecard-held experts on this card's stream: waits ready_ev (recorded on the first card after
     /// its xq_up copy reached the mapped host buffer), copies xq_up and the metadata, runs up -> relu^2 clamp ->
-    /// quantize -> down, copies down rows [0, R_e) of eout floats to down_host, records prompt_done_event.
+    /// quantize -> down, sums ecard rows [0, R_e) per token into partial_host [m][eout] (tok_use/tok_w identify the
+    /// ecard rows), records prompt_done_event.
     bool prompt_start(const Layer& L, int il, int m, int k_e, int R_e, int max_rows_e, const void* xq_up_host,
-                      size_t xq_up_bytes, const int32_t* bounds_host, const int32_t* from_host, void* ready_ev,
-                      float* down_host);
+                      size_t xq_up_bytes, const int32_t* bounds_host, const int32_t* from_host,
+                      const int32_t* tok_use_host, const float* tok_w_host, int used, void* ready_ev,
+                      float* partial_host);
 
     /// Starts n jobs of layer il for m rows: x is the rows' expert input (n_embd floats a row, pinned host memory, as
     /// the CPU's experts read it).  The activation is the layer's: SiTU when situ_beta > 0, else GELU when gelu, else
@@ -99,7 +101,7 @@ private:
     std::vector<int> p_e0_, p_cnt_;
     std::vector<int64_t*> p_at_;
     void *p_xq_up_ = nullptr, *p_up_out_ = nullptr, *p_xq_down_ = nullptr, *p_down_out_ = nullptr;
-    void *p_bounds_ = nullptr, *p_from_ = nullptr;
+    void *p_bounds_ = nullptr, *p_from_ = nullptr, *p_tok_use_ = nullptr, *p_tok_w_ = nullptr;
     size_t p_max_rows_ = 0, p_max_tokens_ = 0;
     int p_ein_ = 0, p_eout_ = 0, p_nff_ = 0;
     bool p_ready_ = false;

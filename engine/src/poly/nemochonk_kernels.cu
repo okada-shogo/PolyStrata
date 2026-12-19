@@ -630,6 +630,50 @@ void nemochonk_moe_sum_add(const float* down, const int32_t* tok_use, const floa
     ck("nemochonk_moe_sum_add");
 }
 
+// The second card's experts are rows [0, ec_rows) of the grouped order; it sums those rows per token on its own
+// device and sends only the token-width partial sums back (2-3x fewer bytes over its slow PCIe link than the rows).
+__global__ void ecard_sum_rows_kernel(float* __restrict__ partial, const float* __restrict__ down,
+                                      const int32_t* __restrict__ tok_use, const float* __restrict__ tok_w, int used,
+                                      int width, int ec_rows) {
+    const int t = blockIdx.x;
+    for (int col = threadIdx.x; col < width; col += blockDim.x) {
+        float acc = 0.f;
+        for (int k = 0; k < used; ++k) {
+            const int u = tok_use[(size_t) t * used + k];
+            if (u < ec_rows) acc += tok_w[(size_t) t * used + k] * down[(size_t) u * width + col];
+        }
+        partial[(size_t) t * width + col] = acc;
+    }
+}
+
+void nemochonk_ecard_sum_rows(float* partial, const float* down, const int32_t* tok_use, const float* tok_w, int tokens,
+                              int used, int width, int ec_rows, void* stream) {
+    if (tokens <= 0 || used <= 0 || width <= 0) return;
+    ecard_sum_rows_kernel<<<tokens, 256, 0, cs(stream)>>>(partial, down, tok_use, tok_w, used, width, ec_rows);
+    ck("nemochonk_ecard_sum_rows");
+}
+
+__global__ void moe_sum_add_ecard_kernel(const float* __restrict__ down, const int32_t* __restrict__ tok_use,
+                                         const float* __restrict__ tok_w, const float* __restrict__ partial,
+                                         float* __restrict__ out, int used, int width, int ec_rows) {
+    const int t = blockIdx.x;
+    for (int col = threadIdx.x; col < width; col += blockDim.x) {
+        float acc = 0.f;
+        for (int k = 0; k < used; ++k) {
+            const int u = tok_use[(size_t) t * used + k];
+            if (u >= ec_rows) acc += tok_w[(size_t) t * used + k] * down[(size_t) u * width + col];
+        }
+        out[(size_t) t * width + col] += acc + partial[(size_t) t * width + col];
+    }
+}
+
+void nemochonk_moe_sum_add_ecard(const float* down, const int32_t* tok_use, const float* tok_w, const float* partial,
+                                 float* out, int tokens, int used, int width, int ec_rows, void* stream) {
+    if (tokens <= 0 || used <= 0 || width <= 0) return;
+    moe_sum_add_ecard_kernel<<<tokens, 256, 0, cs(stream)>>>(down, tok_use, tok_w, partial, out, used, width, ec_rows);
+    ck("nemochonk_moe_sum_add_ecard");
+}
+
 void relu2_clamp_rows(const float* x, float* out, int n, int rows, float clamp, void* stream) {
     const size_t all = (size_t) n * (size_t) rows;
     if (all == 0) return;

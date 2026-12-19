@@ -67,7 +67,7 @@ ExpertCard::~ExpertCard() {
         if (p) cudaFree(p);
     for (int64_t* p : p_at_)
         if (p) cudaFree(p);
-    for (void* p : {p_xq_up_, p_up_out_, p_xq_down_, p_down_out_, p_bounds_, p_from_})
+    for (void* p : {p_xq_up_, p_up_out_, p_xq_down_, p_down_out_, p_bounds_, p_from_, p_tok_use_, p_tok_w_})
         if (p) cudaFree(p);
     if (prompt_done_ev_) cudaEventDestroy((cudaEvent_t) prompt_done_ev_);
     if (out_) cudaFreeHost(out_);
@@ -180,10 +180,12 @@ bool ExpertCard::prompt_ensure(int max_rows, int max_tokens, int ein, int eout, 
     ok = ok && alloc(p_down_out_, down_out);
     ok = ok && alloc(p_bounds_, bbytes);
     ok = ok && alloc(p_from_, fbytes);
+    ok = ok && alloc(p_tok_use_, fbytes);
+    ok = ok && alloc(p_tok_w_, (size_t) max_rows * sizeof(float));
     if (!ok) {
-        for (void* p : {p_xq_up_, p_up_out_, p_xq_down_, p_down_out_, p_bounds_, p_from_})
+        for (void* p : {p_xq_up_, p_up_out_, p_xq_down_, p_down_out_, p_bounds_, p_from_, p_tok_use_, p_tok_w_})
             if (p) cudaFree(p);
-        p_xq_up_ = p_up_out_ = p_xq_down_ = p_down_out_ = p_bounds_ = p_from_ = nullptr;
+        p_xq_up_ = p_up_out_ = p_xq_down_ = p_down_out_ = p_bounds_ = p_from_ = p_tok_use_ = p_tok_w_ = nullptr;
         p_ready_ = false;
         return false;
     }
@@ -197,11 +199,12 @@ bool ExpertCard::prompt_ensure(int max_rows, int max_tokens, int ein, int eout, 
 }
 
 bool ExpertCard::prompt_start(const Layer& L, int il, int m, int k_e, int R_e, int max_rows_e, const void* xq_up_host,
-                              size_t xq_up_bytes, const int32_t* bounds_host, const int32_t* from_host, void* ready_ev,
-                              float* down_host) {
+                              size_t xq_up_bytes, const int32_t* bounds_host, const int32_t* from_host,
+                              const int32_t* tok_use_host, const float* tok_w_host, int used, void* ready_ev,
+                              float* partial_host) {
     if (!p_ready_ || il < 0 || il >= n_layer_ || !p_at_[(size_t) il] || k_e <= 0 || m <= 0 || R_e <= 0 ||
-        R_e > (int) p_max_rows_ || m > (int) p_max_tokens_ || !xq_up_host || !bounds_host || !from_host || !ready_ev ||
-        !down_host)
+        R_e > (int) p_max_rows_ || m > (int) p_max_tokens_ || used <= 0 || (size_t) m * (size_t) used > p_max_rows_ ||
+        !xq_up_host || !bounds_host || !from_host || !tok_use_host || !tok_w_host || !ready_ev || !partial_host)
         return false;
     OnDevice on(device_);
     cudaStream_t st = (cudaStream_t) stream_;
@@ -209,6 +212,10 @@ bool ExpertCard::prompt_start(const Layer& L, int il, int m, int k_e, int R_e, i
     if (e == cudaSuccess) e = cudaMemcpyAsync(p_bounds_, bounds_host, (size_t) (k_e + 1) * sizeof(int32_t),
                                               cudaMemcpyHostToDevice, st);
     if (e == cudaSuccess) e = cudaMemcpyAsync(p_from_, from_host, (size_t) R_e * sizeof(int32_t),
+                                              cudaMemcpyHostToDevice, st);
+    if (e == cudaSuccess) e = cudaMemcpyAsync(p_tok_use_, tok_use_host, (size_t) m * (size_t) used * sizeof(int32_t),
+                                              cudaMemcpyHostToDevice, st);
+    if (e == cudaSuccess) e = cudaMemcpyAsync(p_tok_w_, tok_w_host, (size_t) m * (size_t) used * sizeof(float),
                                               cudaMemcpyHostToDevice, st);
     if (e == cudaSuccess) e = cudaMemcpyAsync(p_xq_up_, xq_up_host, xq_up_bytes, cudaMemcpyHostToDevice, st);
     bool ok = e == cudaSuccess;
@@ -223,8 +230,14 @@ bool ExpertCard::prompt_start(const Layer& L, int il, int m, int k_e, int R_e, i
         ok = kernels::gemm_iq_i8_grouped((int) L.d_type, (const void*) ((const uint8_t*) arena_ + L.gu2()), 0, p_eout_,
                                          n_ff_, p_xq_down_, R_e, (const int32_t*) p_bounds_, k_e, max_rows_e, nullptr,
                                          (float*) p_down_out_, p_eout_, st, nullptr, (const int64_t*) p_at_[(size_t) il]);
+    // Sum this card's rows per token; p_up_out_ is free once down has read its quantized input, so reuse it for the
+    // [m][eout] partial sums copied back (far fewer bytes than the R_e rows over this card's slow PCIe link).
+    float* const partial_dev = (float*) p_up_out_;
+    if (ok)
+        nemochonk_ecard_sum_rows(partial_dev, (const float*) p_down_out_, (const int32_t*) p_tok_use_,
+                                 (const float*) p_tok_w_, m, used, p_eout_, R_e, st);
     if (ok && e == cudaSuccess)
-        e = cudaMemcpyAsync(down_host, p_down_out_, (size_t) R_e * (size_t) p_eout_ * sizeof(float),
+        e = cudaMemcpyAsync(partial_host, partial_dev, (size_t) m * (size_t) p_eout_ * sizeof(float),
                             cudaMemcpyDeviceToHost, st);
     if (ok && e == cudaSuccess) e = cudaEventRecord((cudaEvent_t) prompt_done_ev_, st);
     if (!ok || e != cudaSuccess) {

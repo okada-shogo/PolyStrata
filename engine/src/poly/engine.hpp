@@ -3166,6 +3166,15 @@ private:
     void* su_ecard_down_hdev_ = nullptr;
     size_t su_ecard_down_floats_ = 0;
     void* su_ecard_ready_ev_ = nullptr;
+    // Single-up prompt uploads: the uploaded expert ranges of the mapped model file are registered with
+    // cudaHostRegister once (the mapping is writable private), so the loader thread issues direct H2D DMA from
+    // the page cache without memcpy into staged pinned buffers and without holding a CPU core or RAM bandwidth.
+    int su_armed_il_ = -1;   ///< layer of the active prompt read whose single-up slots are prefetched (tail packs reuse them)
+    bool su_pin_done_ = false;
+    std::vector<std::pair<void*, size_t>> su_pin_ranges_;
+    size_t su_pinned_bytes_ = 0;
+    bool su_pin_range_covers(const void* p, size_t bytes) const;
+    void su_register_upload_ranges();
 #endif
     void activate_cold_pool(size_t slots, size_t alloc_bytes,
                             const std::vector<PoolClassPlan>* commit_classes = nullptr);

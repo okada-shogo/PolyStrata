@@ -479,7 +479,9 @@ private:
 #if defined(__APPLE__)
         void* p = mmap(nullptr, size_, PROT_READ, MAP_SHARED, fd, 0);
 #else
-        void* p = mmap(nullptr, size_, PROT_READ, MAP_PRIVATE, fd, 0);
+        // Writable private mapping: the pages stay clean file-backed until written, and cudaHostRegister() rejects
+        // a read-only file mapping on Linux (the single-up prompt upload pins its expert ranges for direct DMA).
+        void* p = mmap(nullptr, size_, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
 #endif
         if (p == MAP_FAILED) throw std::runtime_error("mmap failed");
         base_ = (const uint8_t*)p;
