@@ -5886,7 +5886,9 @@ int serve(Session& ss) {
                 piece_t0 = Clock::now();
                 ss.maybe_shrink_host_ram(false);
                 const int had = engine.cached_experts();
-                if (engine.mind_vram()) {
+                // A long prompt on an architecture with the streamed single-up batch path is about to shrink the
+                // cache for its staging buffers: growing it here only to cut it back next is wasted VRAM churn.
+                if (!(n >= 64 && engine.has_single_up_arch()) && engine.mind_vram()) {
                     ss.sync_policy_all_cached();
                     std::fprintf(stderr, "strata-poly: the expert cache %d -> %d experts (%.2f GiB) for the VRAM free "
                                          "now, %lld MiB left\n",

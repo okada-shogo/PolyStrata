@@ -437,18 +437,19 @@ __device__ __forceinline__ float gdp_rec_row_load(const float* __restrict__ qn, 
 // float4, warps 4-6 load v/gate/beta/decay; every compute thread reads two float4 per vector instead of eight
 // scalar LDS.  Two shared buffers, one __syncthreads per row, next-row loads issued before the current row's
 // serial update chain.
-__global__ void __launch_bounds__(64) gdp_rec_shared_kernel(const float* __restrict__ qn, const float* __restrict__ kn,
+__global__ void __launch_bounds__(128) gdp_rec_shared_kernel(const float* __restrict__ qn, const float* __restrict__ kn,
                                                    const float* __restrict__ vn,
                                                    const float* __restrict__ beta_sig,
                                                    const float* __restrict__ decay_in,
                                                    const float* __restrict__ gate_proj,
                                                    float* __restrict__ rec_state, float* __restrict__ out,
                                                    int rows, int heads) {
-    constexpr int D = 128, V = 64, UPD = 3, CB = 4, VSTRIDE = 12;
-    constexpr int QOFF = 0, KOFF = 16 * VSTRIDE, VOFF = KOFF + 3 * 16 * VSTRIDE, BOFF = VOFF + 3 * 4,
-                  DECOFF = BOFF + 3, ROWF = (DECOFF + 1 + 3) & ~3;
+    (void) gate_proj;
+    constexpr int D = 128, V = 64, UPD = 3, CB = 8, VSTRIDE = 12;
+    constexpr int QOFF = 0, KOFF = 16 * VSTRIDE, VOFF = KOFF + 3 * 16 * VSTRIDE, BOFF = VOFF + CB * 4,
+                  ROWF = (BOFF + 4 + 3) & ~3;
     __shared__ __align__(16) float sbuf[2][ROWF];
-    const int head = blockIdx.x >> 4, cblk = blockIdx.x & 15;
+    const int head = blockIdx.x >> 3, cblk = blockIdx.x & 7;
     if (head >= heads) return;
     const int tid = threadIdx.x;
     const int warp = tid >> 5, lane = tid & 31;
@@ -461,8 +462,11 @@ __global__ void __launch_bounds__(64) gdp_rec_shared_kernel(const float* __restr
 #pragma unroll
     for (int j = 0; j < 8; ++j)
         st[j] = rec_state[(size_t) head * V * D + (size_t) col * D + j * 16 + part];
-    auto compute_row = [&](const float* sb, int row) {
-        const float dec = sb[DECOFF];
+    auto compute_row_at = [&](const float* sb, int row) {
+        const float4 bd = *reinterpret_cast<const float4*>(sb + BOFF);
+        const float dec = bd.x;
+        const float4 vv = *reinterpret_cast<const float4*>(sb + VOFF + col_local * 4);
+        const float vs[3] = {vv.x, vv.y, vv.z};
 #pragma unroll
         for (int u = 0; u < UPD; ++u) {
             const float* kp = sb + KOFF + u * 16 * VSTRIDE + part * VSTRIDE;
@@ -473,9 +477,8 @@ __global__ void __launch_bounds__(64) gdp_rec_shared_kernel(const float* __restr
             const float d1 = st[4]*kk[4] + st[5]*kk[5] + st[6]*kk[6] + st[7]*kk[7];
             const float kv = group16_sum(d0 + d1);
             const float decay = u == 0 ? dec : 1.0f;
-            const float sv = sb[VOFF + u * 4 + col_local];
-            const float bsu = sb[BOFF + u];
-            const float delta = (sv - decay * kv) * bsu;
+            const float bsu = u == 0 ? bd.y : (u == 1 ? bd.z : bd.w);
+            const float delta = (vs[u] - decay * kv) * bsu;
 #pragma unroll
             for (int j = 0; j < 8; ++j) st[j] = decay * st[j] + kk[j] * delta;
         }
@@ -485,35 +488,35 @@ __global__ void __launch_bounds__(64) gdp_rec_shared_kernel(const float* __restr
         const float e0 = st[0]*q0.x + st[1]*q0.y + st[2]*q0.z + st[3]*q0.w;
         const float e1 = st[4]*q1.x + st[5]*q1.y + st[6]*q1.z + st[7]*q1.w;
         const float dotq = group16_sum(e0 + e1);
-        if (part == 0) {
-            const float raw = dotq * scale;
-            const float gv = gate_proj[(size_t) row * gate_width + head * V + col];
-            out[(size_t) row * gate_width + head * V + col] = raw * silu(gv);
-        }
+        if (part == 0) out[(size_t) row * gate_width + head * V + col] = dotq * scale;
     };
-    float4 a0{}, a1{}, b0{}, b1{};
-    float csa = 0.f, csb = 0.f;
-    auto issue = [&](int row, float4& c40, float4& c41, float& cs) {
+    struct LReg { float4 a, b, vt, bd; };
+    auto issue = [&](int row, LReg& lr) {
         if (row >= rows) return;
         if (warp == 0) {
-            c40 = reinterpret_cast<const float4*>(qn + (size_t) row * q_width + head * 128)[lane];
-            c41 = reinterpret_cast<const float4*>(kn + (size_t) row * k_width + head * 128)[lane];
-            if (lane < 12) {
-                const int u = lane >> 2, cc = lane & 3;
-                cs = vn[(size_t) row * v_width + (size_t) u * heads * 64 + head * 64 + cblk * 4 + cc];
-            } else if (lane < 15) {
-                cs = beta_sig[((size_t) row * heads + head) * 3 + (lane - 12)];
-            } else if (lane == 15) {
-                cs = decay_in[(size_t) row * heads + head];
+            lr.a = reinterpret_cast<const float4*>(qn + (size_t) row * q_width + head * 128)[lane];
+            lr.b = reinterpret_cast<const float4*>(kn + (size_t) row * k_width + head * 128)[lane];
+            if (lane < CB) {
+                const int cc = cblk * CB + lane;
+                const float* vr = vn + (size_t) row * v_width + head * V + cc;
+                lr.vt.x = vr[0];
+                lr.vt.y = vr[(size_t) heads * V];
+                lr.vt.z = vr[(size_t) 2 * heads * V];
+                lr.vt.w = 0.f;
+            } else if (lane == CB) {
+                const float* bp2 = beta_sig + ((size_t) row * heads + head) * 3;
+                lr.bd.x = decay_in[(size_t) row * heads + head];
+                lr.bd.y = bp2[0];
+                lr.bd.z = bp2[1];
+                lr.bd.w = bp2[2];
             }
-        } else {
-            const int u = warp;
-            c40 = reinterpret_cast<const float4*>(kn + (size_t) row * k_width + (size_t) u * q_width + head * 128)[lane];
-            c41 = reinterpret_cast<const float4*>(kn + (size_t) row * k_width + (size_t) (u + 1) * q_width + head * 128)[lane];
+        } else if (warp == 1) {
+            lr.a = reinterpret_cast<const float4*>(kn + (size_t) row * k_width + (size_t) 1 * q_width + head * 128)[lane];
+            lr.b = reinterpret_cast<const float4*>(kn + (size_t) row * k_width + (size_t) 2 * q_width + head * 128)[lane];
         }
     };
-    auto store_trans = [&](float* dst, const float4& c4) {
-        const float vals[4] = {c4.x, c4.y, c4.z, c4.w};
+    auto store_trans = [&](float* dst, const float4& v) {
+        const float vals[4] = {v.x, v.y, v.z, v.w};
         const int d0 = lane * 4;
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
@@ -521,37 +524,32 @@ __global__ void __launch_bounds__(64) gdp_rec_shared_kernel(const float* __restr
             dst[(d & 15) * VSTRIDE + (d >> 4)] = vals[i];
         }
     };
-    auto store = [&](int slot, const float4& c40, const float4& c41, float cs) {
+    auto store = [&](int slot, const LReg& lr) {
         float* sb = &sbuf[slot][0];
         if (warp == 0) {
-            store_trans(sb + QOFF, c40);
-            store_trans(sb + KOFF, c41);
-            if (lane < 12) {
-                const int u = lane >> 2, cc = lane & 3;
-                sb[VOFF + u * 4 + cc] = cs;
-            } else if (lane < 15) {
-                sb[BOFF + (lane - 12)] = cs;
-            } else if (lane == 15) {
-                sb[DECOFF] = cs;
-            }
-        } else {
-            store_trans(sb + KOFF + 16 * VSTRIDE, c40);
-            store_trans(sb + KOFF + 32 * VSTRIDE, c41);
+            store_trans(sb + QOFF, lr.a);
+            store_trans(sb + KOFF, lr.b);
+            if (lane < CB) *reinterpret_cast<float4*>(sb + VOFF + lane * 4) = lr.vt;
+            else if (lane == CB) *reinterpret_cast<float4*>(sb + BOFF) = lr.bd;
+        } else if (warp == 1) {
+            store_trans(sb + KOFF + 16 * VSTRIDE, lr.a);
+            store_trans(sb + KOFF + 32 * VSTRIDE, lr.b);
         }
     };
-    issue(0, a0, a1, csa);
-    store(0, a0, a1, csa);
+    LReg a0{}, a1{}, b0{}, b1{};
+    issue(0, a0);
+    store(0, a0);
     __syncthreads();
-    if (rows > 1) issue(1, a0, a1, csa);
+    if (rows > 1) issue(1, a0);
     for (int row = 0; row < rows; row += 2) {
-        issue(row + 2, b0, b1, csb);
-        compute_row(sbuf[0], row);
-        if (row + 1 < rows) store(1, a0, a1, csa);
+        issue(row + 2, b0);
+        compute_row_at(sbuf[0], row);
+        if (row + 1 < rows) store(1, a0);
         __syncthreads();
         if (row + 1 >= rows) break;
-        issue(row + 3, a0, a1, csa);
-        compute_row(sbuf[1], row + 1);
-        if (row + 2 < rows) store(0, b0, b1, csb);
+        issue(row + 3, a0);
+        compute_row_at(sbuf[1], row + 1);
+        if (row + 2 < rows) store(0, b0);
         __syncthreads();
     }
 #pragma unroll
@@ -841,16 +839,18 @@ __global__ void __launch_bounds__(256) gdp_prep_fused_kernel(
 }
 
 // Output RMS norm of one (row, head): 64 threads, the two warp sums in the original block_sum's order.
-__global__ void gdp_norm_kernel(float* __restrict__ out, const float* __restrict__ ssm_norm, int rows, int heads,
-                                float rms_eps) {
+__global__ void gdp_norm_kernel(float* __restrict__ out, const float* __restrict__ gate_proj,
+                                const float* __restrict__ ssm_norm, int rows, int heads, float rms_eps) {
     const int row_head = blockIdx.x;
     const int head = row_head % heads;
     const int row = row_head / heads;
     const int tid = threadIdx.x;
     const int gate_width = heads * 64;
+    const size_t off = (size_t) row * gate_width + head * 64 + tid;
     float* const p = out + (size_t) row * gate_width + head * 64;
     __shared__ float part[2];
-    const float x = p[tid];
+    const float gv = gate_proj[off];
+    const float x = p[tid] * (gv / (1.0f + expf(-gv)));
     const float w = warp_sum(x * x);
     if ((tid & 31) == 0) part[tid >> 5] = w;
     __syncthreads();
@@ -1770,31 +1770,36 @@ __global__ void idx_select_rows_kernel(const float* __restrict__ q_rows, const f
             for (int q = 0; q < 8; ++q) qreg[gg][q] = 0.f;
         }
     }
-    for (int base = 0; base < nkeys; base += 8) {
-        const int j = base + wid;
-        if (j < nkeys) {
-            const uint16_t* const krow = kc + (size_t) j * (size_t) dim + sl * 8;
-            float kf[8];
+    auto score_key = [&](int j) {
+        const uint16_t* const krow = kc + (size_t) j * (size_t) dim + sl * 8;
+        float kf[8];
 #pragma unroll
-            for (int q = 0; q < 4; ++q) {
-                const float2 f = __half22float2(*reinterpret_cast<const __half2*>(krow + q * 2));
-                kf[2 * q] = f.x;
-                kf[2 * q + 1] = f.y;
-            }
-            float total = 0.f;
-#pragma unroll
-            for (int gg = 0; gg < 2; ++gg) {
-                float d = 0.f;
-#pragma unroll
-                for (int q = 0; q < 8; ++q) d += qreg[gg][q] * kf[q];
-#pragma unroll
-                for (int o = 1; o < 16; o <<= 1) d += __shfl_xor_sync(0xffffffffu, d, o);
-                total += fmaxf(d, 0.f) * wreg[gg];
-            }
-            total += __shfl_xor_sync(0xffffffffu, total, 16);
-            if (lane == 0) sc[j] = total;
+        for (int q = 0; q < 4; ++q) {
+            const float2 f = __half22float2(*reinterpret_cast<const __half2*>(krow + q * 2));
+            kf[2 * q] = f.x;
+            kf[2 * q + 1] = f.y;
         }
+        float total = 0.f;
+#pragma unroll
+        for (int gg = 0; gg < 2; ++gg) {
+            float d = 0.f;
+#pragma unroll
+            for (int q = 0; q < 8; ++q) d += qreg[gg][q] * kf[q];
+#pragma unroll
+            for (int o = 1; o < 16; o <<= 1) d += __shfl_xor_sync(0xffffffffu, d, o);
+            total += fmaxf(d, 0.f) * wreg[gg];
+        }
+        total += __shfl_xor_sync(0xffffffffu, total, 16);
+        if (lane == 0) sc[j] = total;
+    };
+    int base = 0;
+    for (; base + 16 <= nkeys; base += 16) {
+        const int j1 = base + wid, j2 = base + 8 + wid;
+        score_key(j1);
+        score_key(j2);
     }
+    for (; base + 8 <= nkeys; base += 8) score_key(base + wid);
+    if (base + wid < nkeys) score_key(base + wid);
     __syncthreads();
 
     uint32_t prefix = 0, mask = 0;
@@ -2387,7 +2392,7 @@ void gdp_layer(const float* q_proj, const float* k_proj, const float* v_proj, co
     ck("gdp_state");
     if (gdp_trace) cudaEventRecord(tev[2], s);
     if (gdp_rec_smem)
-        gdp_rec_shared_kernel<<<heads * 16, 64, 0, s>>>(qn, kn, vn, beta_sig, decay, gate_proj, rec_state, out, rows,
+        gdp_rec_shared_kernel<<<heads * 8, 128, 0, s>>>(qn, kn, vn, beta_sig, decay, gate_proj, rec_state, out, rows,
                                                           heads);
     else if (gdp_rec32)
         gdp_rec_warp_kernel<<<heads * 8, 256, 0, s>>>(qn, kn, vn, beta_sig, decay, gate_proj, rec_state, out, rows,
@@ -2396,7 +2401,7 @@ void gdp_layer(const float* q_proj, const float* k_proj, const float* v_proj, co
         gdp_rec_kernel<<<heads * 4, 256, 0, s>>>(qn, kn, vn, beta_sig, decay, gate_proj, rec_state, out, rows, heads);
     ck("gdp_rec");
     if (gdp_trace) cudaEventRecord(tev[3], s);
-    gdp_norm_kernel<<<rows * heads, 64, 0, s>>>(out, ssm_norm, rows, heads, rms_eps);
+    gdp_norm_kernel<<<rows * heads, 64, 0, s>>>(out, gate_proj, ssm_norm, rows, heads, rms_eps);
     ck("gdp_norm");
     if (gdp_trace) {
         cudaEventRecord(tev[4], s);

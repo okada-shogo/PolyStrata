@@ -6818,6 +6818,12 @@ int Engine::grow_from_pool() {
 #endif
 }
 
+bool Engine::has_single_up_arch() const {
+    for (const Layer& L : layers_)
+        if (L.moe && L.single_up) return true;
+    return false;
+}
+
 bool Engine::mind_vram() {
     bool changed = false;
     for (Engine* e = this; e; e = e->next_.get()) changed = e->mind_card_vram() || changed;
@@ -7657,6 +7663,7 @@ int Engine::grow_cache(size_t bytes, bool later) {
             continue;
         }
         const size_t e = (size_t) c.e;
+        const uint8_t* su_gate = nullptr, *su_up = nullptr, *su_down = nullptr;
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
         if (L.mxfp8_slots) {
             const size_t total_mx = 2 * L.mxfp8_gu_bytes + L.mxfp8_d_bytes;
@@ -7670,6 +7677,9 @@ int Engine::grow_cache(size_t bytes, bool later) {
         if (const uint8_t* m = mirror(c.il, c.e)) {
             h2d(s, m, L.gu2() + L.d_bytes);
             if (!refills_mirror()) to_give.emplace_back(c.il, c.e);
+        } else if (L.u_bytes == 0 && su_host_weights(c.il, c.e, L, su_gate, su_up, su_down)) {
+            h2d(s, su_gate, L.gu2());
+            h2d(s + L.gu2(), su_down, L.d_bytes);
         } else {
             h2d(s, L.exp_gate + e * L.gu_stride, L.gu_bytes);
             if (L.u_bytes) h2d(s + L.gu_bytes, L.exp_up + e * L.u_stride, L.u_bytes);
@@ -14256,6 +14266,10 @@ bool Engine::su_batch_prepare_read(int all_tokens) {
     const size_t ring_bytes = (size_t) ring_n * ring_slot_bytes;
     const size_t total_extra = allx_bytes + shared_bytes + fo_bytes + ecxq_bytes + bounds_bytes + from_bytes +
                                tok_use_bytes + tok_w_bytes + 2 * at_bytes + 2 * sum_meta_bytes + ring_bytes;
+    // Leave enough VRAM free after this prompt's staging is returned for the next prompt of the same size to set up
+    // without cutting the cache and growing it back (the grow's ~800 MiB copy sat in the read's critical path).
+    su_batch_grow_keep_ = total_extra + (size_t) all_tokens * (size_t) streams() * (size_t) n_embd_ * sizeof(float) +
+                          (64ull << 20);
     size_t fb = 0, tb = 0;
     (void) cudaMemGetInfo(&fb, &tb);
     const size_t margin = 32ull << 20;
@@ -14376,6 +14390,10 @@ bool Engine::su_batch_prepare_read(int all_tokens) {
     // Copy plan: every single-up layer's compact expert groups in layer order; events are unique per group of the
     // read (the ring's release events pace the copies behind the consumer by ring_n groups).
     su_batch_plan_.clear();
+    su_batch_up_eid_.assign(layers_.size(), {});
+    su_batch_res_.assign(layers_.size(), {});
+    su_batch_res_count_ = 0;
+    su_batch_res_bytes_ = 0;
     for (int il = lo_; il < hi_; ++il) {
         const Layer& LL = layers_[(size_t) il];
         if (!LL.moe || !LL.single_up) continue;
@@ -14389,6 +14407,20 @@ bool Engine::su_batch_prepare_read(int all_tokens) {
                 ++ec_k;
             }
         const int k_upload = n_expert_ - ec_k;
+        std::vector<int> up_eid;
+        up_eid.reserve((size_t) k_upload);
+        std::vector<uint8_t> res((size_t) n_expert_, 0);
+        for (int e = 0; e < n_expert_; ++e) {
+            if (is_ec[(size_t) e]) continue;
+            up_eid.push_back(e);
+            if (LL.slot[(size_t) e] && LL.u_bytes == 0) {
+                res[(size_t) e] = 1;
+                ++su_batch_res_count_;
+                su_batch_res_bytes_ += LL.gu2() + LL.d_bytes;
+            }
+        }
+        su_batch_up_eid_[il] = std::move(up_eid);
+        su_batch_res_[il] = std::move(res);
         const SuHostMirror* mir = il < (int) su_host_.size() ? &su_host_[(size_t) il] : nullptr;
         const bool mir_ok = mir && mir->gate && mir->down && mir->count == k_upload;
         for (int g0 = 0; g0 < k_upload; g0 += su_batch_g_)
@@ -14432,14 +14464,14 @@ bool Engine::su_batch_prepare_read(int all_tokens) {
     if (su_trace_on())
         std::fprintf(stderr,
                      "SUTRACE_BATCH tokens=%d rcap=%d ring=%d ec_ct=%d ec_rows=%d up=%.1fMiB dn=%.1fMiB shared=%.1fMiB fo=%.1fMiB "
-                     "ecxq=%.1fMiB meta=%.1fMiB extra=%.1fMiB ws=%.1fMiB\n",
+                     "ecxq=%.1fMiB meta=%.1fMiB extra=%.1fMiB ws=%.1fMiB resid=%d/%.1fMiB\n",
                      all_tokens, rcap, ring_n, su_ec_chunk_tokens_, su_ec_max_rows_,
                      double(ring_up_cap) / 1048576.0, double(ring_dn_cap) / 1048576.0,
                      double(shared_bytes) / 1048576.0, double(fo_bytes) / 1048576.0, double(ecxq_bytes) / 1048576.0,
                      double(bounds_bytes + from_bytes + tok_use_bytes + tok_w_bytes) / 1048576.0,
-                     double(total_extra) / 1048576.0, double(ws_bytes) / 1048576.0);
-    if (su_trace_on())
-        std::fprintf(stderr, "SUTRACE_BATCH_PREP ms=%.1f\n", su_at() - prep_t0);
+                     double(total_extra) / 1048576.0, double(ws_bytes) / 1048576.0,
+                     su_batch_res_count_, double(su_batch_res_bytes_) / 1048576.0);
+    if (su_trace_on()) std::fprintf(stderr, "SUTRACE_BATCH_PREP ms=%.1f\n", su_at() - prep_t0);
     return true;
 #endif
 }
@@ -14546,8 +14578,9 @@ void Engine::su_batch_release() {
             size_t fb = 0, tb = 0;
             const int had = cached_;
             const size_t mapped0 = arena_.mapped;
-            if (cudaMemGetInfo(&fb, &tb) == cudaSuccess && fb > (64ull << 20)) {
-                const size_t want = fb - (64ull << 20);
+            const size_t grow_keep = std::max<size_t>(64ull << 20, su_batch_grow_keep_);
+            if (cudaMemGetInfo(&fb, &tb) == cudaSuccess && fb > grow_keep) {
+                const size_t want = fb - grow_keep;
                 const int added = grow_cache(want, false);
                 if (su_trace_on())
                     std::fprintf(stderr, "SUTRACE_BATCH_REL free_ms=%.1f grow_ms=%.1f added=%d total_ms=%.1f cached %d->%d mapped %.0f->%.0f MiB\n",
@@ -14577,13 +14610,42 @@ void Engine::su_batch_emit_copy(int seq) {
     cudaStream_t cp = (cudaStream_t) su_copy_stream_;
     const void* wait_ev = seq < R ? su_batch_init_rel_[seq] : su_batch_release_evs_[(size_t) (seq - R)];
     ck(cudaStreamWaitEvent(cp, (cudaEvent_t) wait_ev, 0), "single-up batch copy wait");
-    if (job.mir_up) {
-        ck(cudaMemcpyAsync(su_batch_ring_[sl][0], job.mir_up + (size_t) g0 * (size_t) L.gu_bytes,
-                           (size_t) glen * (size_t) L.gu_bytes, cudaMemcpyHostToDevice, cp),
-           "single-up batch up copy");
-        ck(cudaMemcpyAsync(su_batch_ring_[sl][1], job.mir_down + (size_t) g0 * (size_t) L.d_bytes,
-                           (size_t) glen * (size_t) L.d_bytes, cudaMemcpyHostToDevice, cp),
-           "single-up batch down copy");
+    const bool have_maps = job.il >= 0 && job.il < (int) su_batch_up_eid_.size() &&
+                           (int) su_batch_up_eid_[(size_t) job.il].size() >= g1 &&
+                           !su_batch_res_[(size_t) job.il].empty();
+    const int* const up_eid = have_maps ? su_batch_up_eid_[(size_t) job.il].data() : nullptr;
+    const uint8_t* const res = have_maps ? su_batch_res_[(size_t) job.il].data() : nullptr;
+    const bool use_skip = up_eid && res;
+    if (job.mir_up && job.mir_down) {
+        uint8_t* const dst_up = (uint8_t*) su_batch_ring_[sl][0];
+        uint8_t* const dst_dn = (uint8_t*) su_batch_ring_[sl][1];
+        if (use_skip) {
+            for (int ci = g0; ci < g1;) {
+                if (res[up_eid[ci]]) {
+                    ++ci;
+                    continue;
+                }
+                int cj = ci + 1;
+                while (cj < g1 && !res[up_eid[cj]]) ++cj;
+                const size_t n = (size_t) (cj - ci);
+                ck(cudaMemcpyAsync(dst_up + (size_t) (ci - g0) * (size_t) L.gu_bytes,
+                                   job.mir_up + (size_t) ci * (size_t) L.gu_bytes, n * (size_t) L.gu_bytes,
+                                   cudaMemcpyHostToDevice, cp),
+                   "single-up batch up copy");
+                ck(cudaMemcpyAsync(dst_dn + (size_t) (ci - g0) * (size_t) L.d_bytes,
+                                   job.mir_down + (size_t) ci * (size_t) L.d_bytes, n * (size_t) L.d_bytes,
+                                   cudaMemcpyHostToDevice, cp),
+                   "single-up batch down copy");
+                ci = cj;
+            }
+        } else {
+            ck(cudaMemcpyAsync(dst_up, job.mir_up + (size_t) g0 * (size_t) L.gu_bytes,
+                               (size_t) glen * (size_t) L.gu_bytes, cudaMemcpyHostToDevice, cp),
+               "single-up batch up copy");
+            ck(cudaMemcpyAsync(dst_dn, job.mir_down + (size_t) g0 * (size_t) L.d_bytes,
+                               (size_t) glen * (size_t) L.d_bytes, cudaMemcpyHostToDevice, cp),
+               "single-up batch down copy");
+        }
     } else {
         std::vector<int> ec_ids;
         if (su_batch_ec_ok_ && ecard_) ec_ids = ecard_->prompt_ids(job.il);
@@ -14601,6 +14663,7 @@ void Engine::su_batch_emit_copy(int seq) {
             if (!is_ec[(size_t) e]) up_eid.push_back(e);
         for (int ci = g0; ci < g1; ++ci) {
             const int e = up_eid[(size_t) ci];
+            if (use_skip && res[e]) continue;
             ck(cudaMemcpyAsync((uint8_t*) su_batch_ring_[sl][0] + (size_t) (ci - g0) * (size_t) L.gu_bytes,
                                L.exp_gate + (size_t) e * L.gu_bytes, (size_t) L.gu_bytes, cudaMemcpyHostToDevice, cp),
                "single-up batch up copy");
@@ -14956,8 +15019,14 @@ void Engine::su_batch_layer(Layer& L, int il, int n_packs, float* r0, float* d_r
     };
     std::vector<SEnt> ents;
     int meta_row = 0;
+    const int ring_n_meta = std::max(1, su_batch_ring_n_);
     for (int g0 = 0; g0 < k_upload; g0 += su_batch_g_) {
         const int g1 = std::min(k_upload, g0 + su_batch_g_);
+        const int gj_meta = (int) groups.size();
+        const int seq_meta = su_gpu_seq_ + gj_meta;
+        const int slot_meta = seq_meta % ring_n_meta;
+        const void* const ring_up = su_batch_ring_[slot_meta][0];
+        const void* const ring_dn = su_batch_ring_[slot_meta][1];
         const int sub0 = (int) subs.size();
         std::vector<Chunk> chunks;
         for (int ci = g0; ci < g1; ++ci) {
@@ -14996,8 +15065,15 @@ void Engine::su_batch_layer(Layer& L, int il, int n_packs, float* r0, float* d_r
                     const Chunk& ch = *list[q];
                     pref += ch.m;
                     su_b_bounds_compact_.push_back(pref);
-                    at_up_host.push_back((int64_t) (ch.ci - g0) * (int64_t) L.gu_bytes);
-                    at_dn_host.push_back((int64_t) (ch.ci - g0) * (int64_t) L.d_bytes);
+                    const int e_ch = up_eid[(size_t) ch.ci];
+                    const uint8_t* const slot_ch = L.slot[(size_t) e_ch];
+                    if (slot_ch && L.u_bytes == 0) {
+                        at_up_host.push_back((int64_t) ((uintptr_t) slot_ch - (uintptr_t) ring_up));
+                        at_dn_host.push_back((int64_t) ((uintptr_t) (slot_ch + L.gu2()) - (uintptr_t) ring_dn));
+                    } else {
+                        at_up_host.push_back((int64_t) (ch.ci - g0) * (int64_t) L.gu_bytes);
+                        at_dn_host.push_back((int64_t) (ch.ci - g0) * (int64_t) L.d_bytes);
+                    }
                     for (int r = 0; r < ch.m; ++r) {
                         const size_t src = (size_t) ex_off[(size_t) ch.ci] + (size_t) ch.off + (size_t) r;
                         const int t = route_t[src];

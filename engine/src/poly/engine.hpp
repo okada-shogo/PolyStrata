@@ -891,6 +891,7 @@ public:
     /// Between requests: the cache gives up VRAM when little is free, and takes VRAM that came free (see the
     /// definition for how much stays free).  True when it changed.
     bool mind_vram();
+    bool has_single_up_arch() const;
     /// At a request's start, the engine at the furthest point of its `end` tokens it could come back to: the
     /// attention caches give back the rows past `end` that the request before did not reach either.  One long
     /// request leaves them grown, and the expert cache would stay that much smaller for every request after it.
@@ -3167,6 +3168,13 @@ private:
         const uint8_t* mir_down = nullptr;
     };
     std::vector<SuBatchCopy> su_batch_plan_;
+    // Per-layer non-ecard expert order (same compact order as the host mirror) and which of them are already
+    // resident in the main card's expert cache (their chunks point straight at L.slot instead of the ring copy).
+    std::vector<std::vector<int>> su_batch_up_eid_;
+    std::vector<std::vector<uint8_t>> su_batch_res_;
+    int su_batch_res_count_ = 0;
+    size_t su_batch_res_bytes_ = 0;
+    size_t su_batch_grow_keep_ = 0;
     void* su_batch_ec_ready_ev_ = nullptr;
     void* su_batch_all_x_ = nullptr;
     size_t su_batch_all_x_bytes_ = 0;

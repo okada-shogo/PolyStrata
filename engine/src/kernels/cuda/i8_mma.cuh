@@ -582,7 +582,8 @@ __global__ void __launch_bounds__(i8m_threads(T, NJ, WR)) i8m_kernel(const uint8
     const int ntok = min(MT, r1 - c0);
     const int n0 = blockIdx.x * WR;
     const int tid = threadIdx.x;
-    const uint8_t* const mat = W + (at ? (size_t) at[e] : (size_t) e * mat_bytes);   // matrix e
+    const uint8_t* const mat = at ? reinterpret_cast<const uint8_t*>((uintptr_t) W + (uintptr_t) at[e])
+                                  : W + (size_t) e * mat_bytes;   // matrix e (at may point outside W: resident slot)
 
     const uint32_t* grid_rd = i8_grid_src<T>();
     if constexpr (SM::GW > 0) {
