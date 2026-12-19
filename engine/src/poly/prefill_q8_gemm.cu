@@ -577,21 +577,73 @@ gemm_cpasync_kernel(const STRATA_GRID_CONST CpArgs p) {
             cp_wait<0>();
             __syncthreads();
         }
-        for (int kt = 0; kt < full_kt; ++kt) {
-            const bool has_next = (kt + 1 < p.k_tiles);
-            if (has_next) {
-                issue_act(kt + 1);
-                issue_wt_planes(kt + 1);
+        const bool fast_tile = (BT == 64 && BR == 64) && full_kt == p.k_tiles && (full_kt % 2) == 0 &&
+                               tok0 + BT <= p.ntok && row0 + BR <= seg.rows;
+        if (fast_tile) {
+            constexpr int AIT = (BT * 8) / NT;
+            constexpr int WIT = (BR * 8) / NT;
+            constexpr int RSTEP = NT >> 3;
+            const int row0_t = tid >> 3, ch = tid & 7, byte = ch << 4;
+            const int sw0 = row0_t * BK + (byte ^ ((row0_t & 7) << 4));
+            const size_t steprow = (size_t) RSTEP * (size_t) p.k_cols;
+            const uint8_t* abase = (const uint8_t*) p.act_codes + (size_t) (tok0 + row0_t) * (size_t) p.k_cols + byte;
+            const uint8_t* wbase = (const uint8_t*) seg.w_codes + (size_t) (row0 + row0_t) * (size_t) p.k_cols + byte;
+            const bool have_a_sc = tid < BT, have_w_sc = tid < BR / 2;
+            const int aks = have_a_sc ? tid / (BT / 4) : 0;
+            const int aoff = have_a_sc ? (tid % (BT / 4)) * 4 : 0;
+            const int wks = have_w_sc ? tid / (BR / 8) : 0;
+            const int woff = have_w_sc ? (tid % (BR / 8)) * 8 : 0;
+            const float* abase_sc =
+                have_a_sc ? (p.a_scale + (size_t) aks * (size_t) p.a_sc_ld + (size_t) tok0 + aoff) : nullptr;
+            const uint16_t* wbase_sc =
+                have_w_sc ? (seg.w_scale + (size_t) wks * (size_t) seg.w_sc_ld + (size_t) row0 + woff) : nullptr;
+            auto issue_fast = [&](int st, int kn) {
+                unsigned char* act_st = act + st * BT * BK;
+                float* asc_st = asc + st * 4 * BT;
+                unsigned char* wt_st = wt + st * BR * BK;
+                __half* wsc_st = wsc + st * 4 * BR;
+                const uint8_t* aptr = abase + (size_t) kn * BK;
+                const int8_t* wptr = reinterpret_cast<const int8_t*>(wbase) + (size_t) kn * BK;
+#pragma unroll
+                for (int i = 0; i < AIT; ++i)
+                    cp16_zfill(act_st + sw0 + i * RSTEP * BK, aptr + (size_t) i * steprow, true);
+                if (have_a_sc)
+                    cp16_zfill(asc_st + aks * BT + aoff, abase_sc + (size_t) kn * 4 * (size_t) p.a_sc_ld, true);
+#pragma unroll
+                for (int i = 0; i < WIT; ++i)
+                    cp16_zfill(wt_st + sw0 + i * RSTEP * BK, wptr + (size_t) i * steprow, true);
+                if (have_w_sc)
+                    cp16_zfill(wsc_st + wks * BR + woff, wbase_sc + (size_t) kn * 4 * (size_t) seg.w_sc_ld, true);
+            };
+            for (int kt = 0; kt < full_kt; kt += 2) {
+                issue_fast(1, kt + 1);
                 cp_commit();
-            }
-            mma_stage(kt & 1, 4, std::true_type{});
-            if (has_next) {
+                mma_stage(0, 4, std::true_type{});
+                cp_wait<0>();
+                __syncthreads();
+                if (kt + 2 < p.k_tiles) issue_fast(0, kt + 2);
+                cp_commit();
+                mma_stage(1, 4, std::true_type{});
                 cp_wait<0>();
                 __syncthreads();
             }
-        }
-        if (full_kt < p.k_tiles) {
-            mma_stage(full_kt & 1, p.k_blocks - full_kt * 4, std::false_type{});
+        } else {
+            for (int kt = 0; kt < full_kt; ++kt) {
+                const bool has_next = (kt + 1 < p.k_tiles);
+                if (has_next) {
+                    issue_act(kt + 1);
+                    issue_wt_planes(kt + 1);
+                    cp_commit();
+                }
+                mma_stage(kt & 1, 4, std::true_type{});
+                if (has_next) {
+                    cp_wait<0>();
+                    __syncthreads();
+                }
+            }
+            if (full_kt < p.k_tiles) {
+                mma_stage(full_kt & 1, p.k_blocks - full_kt * 4, std::false_type{});
+            }
         }
     } else if constexpr (RAW_MODE == 1) {
         // Dedicated fast path: K % 256 == 0 and 16B-aligned Q8_0 -> single tight loop, 16B cp.async.cg, 0 stack spills.

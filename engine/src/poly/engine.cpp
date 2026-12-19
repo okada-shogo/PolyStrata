@@ -14226,7 +14226,10 @@ bool Engine::su_batch_prepare_read(int all_tokens) {
     // Enough groups in flight to keep the upload bus busy through a layer's dense phase (~0.12 MiB a token of
     // dense work at PCIe speed); two slots at the least.
     int ring_n = (int) std::ceil((double) all_tokens * 0.19 * 1048576.0 / (double) std::max<size_t>(1, ring_slot_bytes));
-    ring_n = std::max(2, std::min(kSuBatchRingMax, ring_n));
+    // 16 slots measured best on the 8 GB two-card split: 24 slots costs 288 MiB more VRAM (955.9 vs 667.9 MiB
+    // extra) and measured slower prefill (4948-token steady 2373-2389 ms at 24 vs 2310-2311 ms at 16), while
+    // <=12 slots starves the pipeline (B phase 878 ms at 12 vs 770-781 ms at 16-20).
+    ring_n = std::max(2, std::min(std::min(kSuBatchRingMax, 16), ring_n));
     if (const char* v = std::getenv("STRATA_SU_BATCH_RING"))
         if (v && *v) ring_n = std::max(2, std::min(kSuBatchRingMax, std::atoi(v)));
     su_batch_ring_n_ = ring_n;
