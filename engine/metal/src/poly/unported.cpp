@@ -72,6 +72,14 @@ void hc_static_read(const float*, const float*, float*, const float*, float*, in
 void hc_static_write(const float*, const float*, const float*, float*, int, int, int, void*) {
     unported("NemoChonk static hyper-connection write");
 }
+void hc_static_read2(const float*, const float*, const float*, const float*, const float*, float*, float*, int, int,
+                     int, float, void*) {
+    unported("NemoChonk static hyper-connection read2");
+}
+void hc_static_write_read(const float*, const float*, const float*, float*, const float*, const float*, float*, int,
+                          int, int, float, void*) {
+    unported("NemoChonk static hyper-connection write_read");
+}
 void gdp_layer(const float*, const float*, const float*, const float*, const float*, const float*, const float*,
                const float*, const float*, const float*, float*, float*, float*, int, int, int, float, bool, float,
                void*) {

@@ -339,8 +339,9 @@ gemm_cpasync_kernel(const STRATA_GRID_CONST CpArgs p) {
     __half* wsc = reinterpret_cast<__half*>(wt + (IS_RAW ? 1 : ST) * BR * BK);
     unsigned char* raw_q8 = IS_RAW ? reinterpret_cast<unsigned char*>(wsc + 4 * BR) : nullptr;
 
-    // Swizzled CTA tile scheduling (groups of 8 row tiles for L2 reuse of activations).
-    constexpr int G = 8;
+    // CTA tile scheduling: consecutive blocks of one output (weight) tile across all token tiles, so the weight
+    // tile is loaded once into L2 and reused by the other token tiles (the activation matrix fits L2 as well).
+    constexpr int G = 1;
     const int gsz = G * p.tok_tiles;
     const int grp = static_cast<int>(blockIdx.x) / gsz;
     const int rem = static_cast<int>(blockIdx.x) - grp * gsz;
@@ -1104,7 +1105,11 @@ bool opt_in_smem_once(int dev, std::atomic<bool> (&done)[64], Fn kernel, int byt
 
 bool pick_use_128(int64_t ntok, int tiles_128, int sm_count, int max_smem_optin, int need_smem_128) noexcept {
     if (max_smem_optin < need_smem_128) return false;
-    const TileHint hint = tile_hint();
+    static const int tile_env = [] {
+        const char* v = std::getenv("STRATA_Q8_TILE");
+        return v && *v ? std::atoi(v) : 0;
+    }();
+    const TileHint hint = tile_env == 1 ? TileHint::Tile64 : tile_env == 2 ? TileHint::Tile128 : tile_hint();
     if (hint == TileHint::Tile64) return false;
     if (hint == TileHint::Tile128) return true;
     const int tok_128 = static_cast<int>((ntok + 127) / 128);

@@ -127,6 +127,10 @@ void Nemochonk::load_geometry() {
     opt_.prompt_batch = std::min(opt_.prompt_batch, 4096);   // explicit --prompt-batch is kept; scratch is GPU memory
     if (!opt_.prompt_batch_explicit) opt_.prompt_batch = std::min(opt_.prompt_batch, 512);   // NemoChonk's prompt scratch + single-up staging fit 8 GB cards at 512
 
+    // The 64x64 q8_planes tile runs two CTAs a multiprocessor and measured 9-10% faster than 128x128 on every
+    // NemoChonk dense shape (all fit the 3070's 46 SMs and 8 GB card); keep 128x128 available through
+    // STRATA_Q8_TILE=2.
+    prefill_q8::set_tile_hint(prefill_q8::TileHint::Tile64);
     n_layer_ = cfg.n_layer;
     n_embd_ = cfg.n_embd;
     n_vocab_ = cfg.n_vocab;
@@ -164,18 +168,17 @@ void Nemochonk::prepare_lm_head() {
 #if !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
     if (!prefill_q8::q8_planes_enabled()) return;
     auto ok_mat = [](const Dev& d) {
-        return d.p != nullptr && d.type == 8u /* Q8_0 */ && d.n_in >= 256 && (d.n_in % 256) == 0 && d.n_out >= 32 &&
-               (d.n_out % 32) == 0;
+        return d.p != nullptr && d.type == 8u /* Q8_0 */ && d.n_in >= 256 && (d.n_in % 256) == 0 && d.n_out > 0;
     };
     std::vector<Dev*> targets;
     for (int il = 0; il < (int) blocks_.size(); ++il) {
         Block& B = blocks_[(size_t) il];
         Layer& L = layers_[(size_t) il];
         if (B.attention) {
-            for (Dev* d : {&B.wq, &B.wk, &B.wv, &B.wo, &B.idx_q_b, &B.idx_k})
+            for (Dev* d : {&B.wq, &B.wk, &B.wv, &B.wo, &B.idx_q_b, &B.idx_k, &B.idx_proj})
                 if (ok_mat(*d)) targets.push_back(d);
         } else {
-            for (Dev* d : {&B.gwq, &B.gwk, &B.gwv, &B.gwo, &B.gw_gate})
+            for (Dev* d : {&B.gwq, &B.gwk, &B.gwv, &B.gwo, &B.gw_gate, &B.g_alpha, &B.g_beta})
                 if (ok_mat(*d)) targets.push_back(d);
         }
         if (B.has_ffn) {
@@ -183,7 +186,7 @@ void Nemochonk::prepare_lm_head() {
                 for (Dev* d : {&B.ffn_up, &B.ffn_down})
                     if (ok_mat(*d)) targets.push_back(d);
             } else {
-                for (Dev* d : {&L.sh_up, &L.sh_down, &B.latent_down, &B.latent_up})
+                for (Dev* d : {&L.sh_up, &L.sh_down, &B.latent_down, &B.latent_up, &B.gate_inp})
                     if (ok_mat(*d)) targets.push_back(d);
             }
         }
@@ -281,7 +284,8 @@ void Nemochonk::load_layer(int il) {
             B.is_moe = true;
             B.hc_moe_read = f32("hc_moe_read.weight", hyper_);
             B.pre_exp_norm = f32("ffn_pre_exp_norm.weight", n_embd_);
-            B.gate_inp = mat("ffn_gate_inp.weight", n_embd_, n_expert_);
+            B.gate_inp = upload(tensor(il, "ffn_gate_inp.weight"), blk(il, "ffn_gate_inp.weight"), n_embd_,
+                                n_expert_, kQ8);
             const TensorInfo* bt = tensor(il, "exp_probs_b.bias");
             if (!bt || bt->type != kTypeF32 || (int64_t) bt->elements() != n_expert_)
                 throw std::runtime_error(blk(il, "exp_probs_b.bias") + " is not F32 [" + std::to_string(n_expert_) + "]");
@@ -402,12 +406,13 @@ void Nemochonk::assign_scratch() {
     // (the shared expert's output, shared_out_, is kept apart after it since layer_tail reads it after the experts).
     if (scratch_) {
         moe_ws_base_ = shared_x_;
-        moe_ws_floats_ = (size_t) (((const uint8_t*) scratch_ + scratch_at_ - (const uint8_t*) shared_x_) / sizeof(float));
+        moe_ws_floats_ = scratch_at_ - (size_t) ((const float*) shared_x_ - scratch_);
     } else {
         moe_ws_base_ = nullptr;
         moe_ws_floats_ = 0;
     }
     shared_out_ = fbuf(n * n_embd_);
+    arch_shared_out_ = shared_out_;
 }
 
 float* Nemochonk::prompt_moe_workspace(size_t* floats) {
@@ -468,12 +473,9 @@ void Nemochonk::attention_layer(Block& B, int il, int n) {
 void Nemochonk::gdp_layer_run(Block& B, int n) {
     NemoTrace& T = ntr();
     T.mark(17, st_);
-    const Dev* const gqkv_w[3] = {&B.gwq, &B.gwk, &B.gwv};
-    float* const gqkv_y[3] = {gdp_q_, gdp_k_, gdp_v_};
-    lin_multi(gqkv_w, gqkv_y, 3, layer_in_, n);
-    const Dev* const gab_w[3] = {&B.g_alpha, &B.g_beta, &B.gw_gate};
-    float* const gab_y[3] = {gdp_alpha_, gdp_beta_, gdp_gate_};
-    lin_multi(gab_w, gab_y, 3, layer_in_, n);
+    const Dev* const gproj_w[6] = {&B.gwq, &B.gwk, &B.gwv, &B.g_alpha, &B.g_beta, &B.gw_gate};
+    float* const gproj_y[6] = {gdp_q_, gdp_k_, gdp_v_, gdp_alpha_, gdp_beta_, gdp_gate_};
+    lin_multi(gproj_w, gproj_y, 6, layer_in_, n);
     T.mark(18, st_);
     gdp_layer(gdp_q_, gdp_k_, gdp_v_, gdp_alpha_, gdp_beta_, fp(B.g_conv_w), fp(B.g_a), fp(B.g_dt), gdp_gate_,
               fp(B.g_norm), gdp_qn_, gdp_kn_, gdp_vn_, gdp_bw_, gdp_dec_, B.conv_state, B.rec_state, gdp_out_, n,
@@ -494,31 +496,38 @@ void Nemochonk::layer_head(Layer& L, int il, int n) {
     NemoTrace& T = ntr();
     T.mark(0, st_);
 
-    // routed-stream shortcut is read before the attention write updates the streams
-    if (CL.n_ff_exp > 0)
-        hc_static_read(r_, fp(B.hc_moe_read), cur_, fp(B.pre_exp_norm), routed_x_, n_embd_, n, hyper_, rms_eps_, st_);
+    // routed-stream shortcut is read before the attention write updates the streams; MoE layers read the routed
+    // and attention-norm views of the same streams in one kernel
+    if (CL.n_ff_exp > 0) {
+        hc_static_read2(r_, fp(B.hc_moe_read), fp(B.hc_attn_read), fp(B.pre_exp_norm), fp(L.attn_norm), routed_x_,
+                        layer_in_, n_embd_, n, hyper_, rms_eps_, st_);
+    } else {
+        hc_static_read(r_, fp(B.hc_attn_read), cur_, fp(L.attn_norm), layer_in_, n_embd_, n, hyper_, rms_eps_, st_);
+    }
     T.mark(1, st_);
 
     // The MoE router only reads the routed shortcut above; issue it before the attention/GDP work so its host
     // copy is ready while the card computes the dense part of this pack (single-up prompt routing overlaps).
     if (B.is_moe) {
-        lin(B.latent_down, routed_x_, xn_, n);
+        const Dev* const rw[2] = {&B.latent_down, &B.gate_inp};
+        float* const ry[2] = {xn_, rl_};
+        lin_multi(rw, ry, 2, routed_x_, n);
+        router_precomputed_ = true;
         kernels::native_quantize_q8_1(xn_, xq_, moe_latent_ * n, 1, st_);
         moe_router(L, n);
+        router_precomputed_ = false;
     }
-
-    hc_static_read(r_, fp(B.hc_attn_read), cur_, fp(L.attn_norm), layer_in_, n_embd_, n, hyper_, rms_eps_, st_);
     T.mark(2, st_);
     if (CL.attention)
         attention_layer(B, il, n);
     else
         gdp_layer_run(B, n);
     T.mark(3, st_);
-    hc_static_write(ao_, fp(B.hc_attn_write), fp(B.hc_attn_mix), r_, n_embd_, n, hyper_, st_);
-    T.mark(4, st_);
-
     if (B.has_ffn) {
-        hc_static_read(r_, fp(B.hc_ffn_read), cur_, fp(L.ffn_norm), shared_x_, n_embd_, n, hyper_, rms_eps_, st_);
+        // attention write + the following FFN read of the updated streams in one kernel
+        hc_static_write_read(ao_, fp(B.hc_attn_write), fp(B.hc_attn_mix), r_, fp(B.hc_ffn_read), fp(L.ffn_norm),
+                             shared_x_, n_embd_, n, hyper_, rms_eps_, st_);
+        T.mark(4, st_);
         dbg("ffn_in", il, shared_x_, n_embd_);
         T.mark(5, st_);
         if (!B.is_moe) {
@@ -529,6 +538,9 @@ void Nemochonk::layer_head(Layer& L, int il, int n) {
         }
         T.mark(6, st_);
     } else {
+        hc_static_write(ao_, fp(B.hc_attn_write), fp(B.hc_attn_mix), r_, n_embd_, n, hyper_, st_);
+        T.mark(4, st_);
+        T.mark(5, st_);
         T.mark(6, st_);
     }
     if (T.on) {
@@ -569,7 +581,10 @@ void Nemochonk::layer_tail(Layer& L, int il, int n) {
     }
 }
 
-void Nemochonk::router_scores(const Layer& L, int n) { lin(L.gate_inp, routed_x_, rl_, n); }
+void Nemochonk::router_scores(const Layer& L, int n) {
+    if (router_precomputed_) return;
+    lin(L.gate_inp, routed_x_, rl_, n);
+}
 
 void Nemochonk::route(int il, const float* logits, int32_t, int* ids, float* w, float* tmp) const {
     const Block& B = blocks_[(size_t) il];

@@ -4,6 +4,7 @@
 // CPU has no such kernel for is skipped), 1 = a value differs, a four-row kernel has a type this test does not know
 // how to fill, or the IQ2_XS several-rows dispatch is missing on an AVX2 CPU.
 #include "cpu_experts.hpp"
+#include "cpu_iq_avx2_8row.hpp"
 
 #include "strata/quant/act.hpp"
 #include "strata/quant/dot.hpp"
@@ -142,7 +143,10 @@ int main() {
 
     // End-to-end cpu_experts() multi-row bit-exactness (tests dot_rows + dot_x4 + multirow_down together).
     // Expert 0 used by all 4 rows (m=4), Expert 1 by 3 rows (m=3), Expert 2 by 2 rows (m=2), Expert 3 by 1 row (m=1).
+    // The separate cpu_iq8_test covers the AVX2 IQ8 dot_rows approximation (not bit-exact to dot); this block is
+    // about the exact x4/dots/multirow_down paths, so hold the IQ8 shortcut off here.
     {
+        strata::poly::cpu_iq8_override(0);
         strata::poly::Workers workers(2);
         const int n_embd = 512, n_ff = 256, n_rows = 4, n_exp = 4;
         for (const Q::Type t : {Q::Type::IQ2_XXS, Q::Type::IQ2_XS, Q::Type::IQ2_S, Q::Type::IQ3_XXS, Q::Type::IQ3_S}) {
@@ -198,6 +202,7 @@ int main() {
             std::printf("cpu_x4_test: %-8s cpu_experts(rows=4, m=1..4) vs solo: %d of %d floats differ\n", ti->name,
                         differ, n_rows * n_embd);
         }
+        strata::poly::cpu_iq8_override(-1);
     }
     return failed || rows_failed ? 1 : 0;
 }

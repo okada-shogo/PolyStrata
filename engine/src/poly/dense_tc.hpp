@@ -124,6 +124,14 @@ private:
     size_t q8_act_bytes_ = 0;
     uint16_t* q8_wscale_ = nullptr;
     size_t q8_wscale_bytes_ = 0;
+    struct Q8ScaleEnt {
+        const void* w = nullptr;
+        int n_out = 0, n_in = 0;
+        size_t off = 0;
+    };
+    Q8ScaleEnt q8_sc_ent_[32];
+    int q8_sc_n_ = 0;
+    size_t q8_sc_used_ = 0;
 };
 
 }  // namespace strata::poly

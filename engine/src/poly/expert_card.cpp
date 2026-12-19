@@ -11,6 +11,7 @@
 #include "strata/poly/nemochonk_kernels.hpp"
 
 #include <cuda_runtime.h>
+#include <cstdio>
 
 #include <algorithm>
 #include <numeric>
@@ -43,6 +44,11 @@ ExpertCard::ExpertCard(int device, int n_layer, int n_expert, int n_embd, int n_
     cudaStream_t s = nullptr;
     ck(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "--expert-gpu stream");
     stream_ = s;
+    cudaStream_t sh = nullptr, sd = nullptr;
+    ck(cudaStreamCreateWithFlags(&sh, cudaStreamNonBlocking), "--expert-gpu copy-in stream");
+    ck(cudaStreamCreateWithFlags(&sd, cudaStreamNonBlocking), "--expert-gpu copy-out stream");
+    cp_h2d_ = sh;
+    cp_d_ = sd;
     const size_t ff = (size_t) n_ff, row = (size_t) n_embd;
     ck(cudaMalloc((void**) &xf_, (size_t) kCpuRows * row * sizeof(float)), "--expert-gpu scratch");
     ck(cudaMalloc(&xq_, kernels::native_q8_1_bytes(n_embd) * (size_t) kCpuRows), "--expert-gpu scratch");
@@ -59,6 +65,8 @@ ExpertCard::~ExpertCard() {
     if (cudaGetDevice(&home) != cudaSuccess) return;
     cudaSetDevice(device_);
     if (stream_) cudaStreamSynchronize((cudaStream_t) stream_);
+    if (cp_h2d_) cudaStreamSynchronize((cudaStream_t) cp_h2d_);
+    if (cp_d_) cudaStreamSynchronize((cudaStream_t) cp_d_);
     for (void* p : {(void*) xf_, xq_, (void*) g_, (void*) h_, q8_, (void*) d_, (void*) acc_, (void*) arena_})
         if (p) cudaFree(p);
     for (float* p : s_gate_)
@@ -67,11 +75,18 @@ ExpertCard::~ExpertCard() {
         if (p) cudaFree(p);
     for (int64_t* p : p_at_)
         if (p) cudaFree(p);
-    for (void* p : {p_xq_up_, p_up_out_, p_xq_down_, p_down_out_, p_bounds_, p_from_, p_tok_use_, p_tok_w_})
+    for (void* p : {p_xq_up_, p_up_out_, p_xq_down_, p_down_out_, p_bounds_, p_from_, p_tok_use_, p_tok_w_, p_at_chunk_,
+                    p_xq_up2_[0], p_xq_up2_[1], p_bounds2_[0], p_bounds2_[1], p_from2_[0], p_from2_[1],
+                    p_tok_use2_[0], p_tok_use2_[1], p_tok_w2_[0], p_tok_w2_[1], p_at_chunk2_[0], p_at_chunk2_[1],
+                    p_partial2_[0], p_partial2_[1]})
         if (p) cudaFree(p);
+    for (void* e : {in_ev_[0], in_ev_[1], comp_ev_[0], comp_ev_[1], d2h_ev_[0], d2h_ev_[1]})
+        if (e) cudaEventDestroy((cudaEvent_t) e);
     if (prompt_done_ev_) cudaEventDestroy((cudaEvent_t) prompt_done_ev_);
     if (out_) cudaFreeHost(out_);
     if (stream_) cudaStreamDestroy((cudaStream_t) stream_);
+    if (cp_h2d_) cudaStreamDestroy((cudaStream_t) cp_h2d_);
+    if (cp_d_) cudaStreamDestroy((cudaStream_t) cp_d_);
     cudaSetDevice(home);
 }
 
@@ -109,6 +124,7 @@ void ExpertCard::build_prompt_index() {
     p_cnt_.assign((size_t) n_layer_, 0);
     p_ids_.assign((size_t) n_layer_, {});
     p_at_.assign((size_t) n_layer_, nullptr);
+    p_at_host_.assign((size_t) n_layer_, {});
     OnDevice on(device_);
     for (int il = 0; il < n_layer_; ++il) {
         std::vector<int> ids;
@@ -132,6 +148,7 @@ void ExpertCard::build_prompt_index() {
             continue;
         }
         p_at_[(size_t) il] = d;
+        p_at_host_[(size_t) il] = off;
         p_e0_[(size_t) il] = ids[0];
         p_cnt_[(size_t) il] = cnt;
         p_ids_[(size_t) il] = std::move(ids);
@@ -156,8 +173,14 @@ bool ExpertCard::prompt_ensure(int max_rows, int max_tokens, int ein, int eout, 
     const size_t up_out = (size_t) max_rows * (size_t) nff * sizeof(float);
     const size_t xq_dn = (size_t) max_rows * (size_t) nff * 5 / 4 + 256;
     const size_t down_out = (size_t) max_rows * (size_t) eout * sizeof(float);
-    const size_t bbytes = (size_t) (n_expert_ + 1) * sizeof(int32_t);
+    const size_t chunk_cap = (size_t) n_expert_ + (size_t) max_rows / 128 + 64;
+    p_chunk_cap_ = chunk_cap;
+    const size_t bbytes = (chunk_cap + 1) * sizeof(int32_t);
     const size_t fbytes = (size_t) max_rows * sizeof(int32_t);
+    // The token-use tables hold max_tokens x up to 32 experts a token (used <= kMaxUsed): independent of max_rows,
+    // which bounds the second card's expert rows (as many as its prompt scratch fits).
+    const size_t tbytes = (size_t) max_tokens * 32u * sizeof(int32_t);
+    const size_t twbytes = (size_t) max_tokens * 32u * sizeof(float);
     auto alloc = [&](void*& p, size_t bytes) {
         if (p) {
             cudaFree(p);
@@ -176,12 +199,56 @@ bool ExpertCard::prompt_ensure(int max_rows, int max_tokens, int ein, int eout, 
     ok = ok && alloc(p_down_out_, down_out);
     ok = ok && alloc(p_bounds_, bbytes);
     ok = ok && alloc(p_from_, fbytes);
-    ok = ok && alloc(p_tok_use_, fbytes);
-    ok = ok && alloc(p_tok_w_, (size_t) max_rows * sizeof(float));
+    ok = ok && alloc(p_tok_use_, tbytes);
+    ok = ok && alloc(p_tok_w_, twbytes);
+    ok = ok && alloc(p_at_chunk_, chunk_cap * sizeof(int64_t));
+    p_at_cap_ = ok ? chunk_cap : 0;
+    const size_t pbytes = (size_t) max_tokens * (size_t) eout * sizeof(float);
+    if (ok) {
+        for (int b = 0; b < 2 && ok; ++b) {
+            ok = alloc(p_xq_up2_[b], xq_up) && alloc(p_bounds2_[b], bbytes) && alloc(p_from2_[b], fbytes) &&
+                 alloc(p_tok_use2_[b], tbytes) && alloc(p_tok_w2_[b], twbytes) &&
+                 alloc(p_at_chunk2_[b], chunk_cap * sizeof(int64_t)) && alloc(p_partial2_[b], pbytes);
+        }
+    }
+    if (ok) {
+        void* evs[6] = {};
+        bool eok = true;
+        for (int i = 0; i < 6 && eok; ++i) {
+            if (cudaEventCreateWithFlags((cudaEvent_t*) &evs[i], cudaEventDisableTiming) != cudaSuccess) {
+                (void) cudaGetLastError();
+                eok = false;
+            }
+        }
+        if (eok) {
+            for (int b = 0; b < 2; ++b) {
+                if (in_ev_[b]) cudaEventDestroy((cudaEvent_t) in_ev_[b]);
+                if (comp_ev_[b]) cudaEventDestroy((cudaEvent_t) comp_ev_[b]);
+                if (d2h_ev_[b]) cudaEventDestroy((cudaEvent_t) d2h_ev_[b]);
+                in_ev_[b] = evs[b];
+                comp_ev_[b] = evs[2 + b];
+                d2h_ev_[b] = evs[4 + b];
+                cudaEventRecord((cudaEvent_t) in_ev_[b], (cudaStream_t) cp_h2d_);
+                cudaEventRecord((cudaEvent_t) comp_ev_[b], (cudaStream_t) stream_);
+                cudaEventRecord((cudaEvent_t) d2h_ev_[b], (cudaStream_t) cp_d_);
+            }
+            p_buf_seq_ = 0;
+        } else {
+            for (void* e : evs)
+                if (e) cudaEventDestroy((cudaEvent_t) e);
+            ok = false;
+        }
+    }
     if (!ok) {
-        for (void* p : {p_xq_up_, p_up_out_, p_xq_down_, p_down_out_, p_bounds_, p_from_, p_tok_use_, p_tok_w_})
+        for (void* p : {p_xq_up_, p_up_out_, p_xq_down_, p_down_out_, p_bounds_, p_from_, p_tok_use_, p_tok_w_, p_at_chunk_,
+                        p_xq_up2_[0], p_xq_up2_[1], p_bounds2_[0], p_bounds2_[1], p_from2_[0], p_from2_[1],
+                        p_tok_use2_[0], p_tok_use2_[1], p_tok_w2_[0], p_tok_w2_[1], p_at_chunk2_[0], p_at_chunk2_[1],
+                        p_partial2_[0], p_partial2_[1]})
             if (p) cudaFree(p);
-        p_xq_up_ = p_up_out_ = p_xq_down_ = p_down_out_ = p_bounds_ = p_from_ = p_tok_use_ = p_tok_w_ = nullptr;
+        p_xq_up_ = p_up_out_ = p_xq_down_ = p_down_out_ = p_bounds_ = p_from_ = p_tok_use_ = p_tok_w_ = p_at_chunk_ = nullptr;
+        for (int b = 0; b < 2; ++b)
+            p_xq_up2_[b] = p_bounds2_[b] = p_from2_[b] = p_tok_use2_[b] = p_tok_w2_[b] = p_at_chunk2_[b] =
+                p_partial2_[b] = nullptr;
         p_ready_ = false;
         return false;
     }
@@ -197,41 +264,121 @@ bool ExpertCard::prompt_ensure(int max_rows, int max_tokens, int ein, int eout, 
 bool ExpertCard::prompt_start(const Layer& L, int il, int m, int k_e, int R_e, int max_rows_e, const void* xq_up_host,
                               size_t xq_up_bytes, const int32_t* bounds_host, const int32_t* from_host,
                               const int32_t* tok_use_host, const float* tok_w_host, int used, void* ready_ev,
-                              float* partial_host) {
+                              float* partial_host, const int64_t* at_host, int n_buckets, const int* b_e0,
+                              const int* b_nm, const int* b_max_rows) {
     if (!p_ready_ || il < 0 || il >= n_layer_ || !p_at_[(size_t) il] || k_e <= 0 || m <= 0 || R_e <= 0 ||
-        R_e > (int) p_max_rows_ || m > (int) p_max_tokens_ || used <= 0 || (size_t) m * (size_t) used > p_max_rows_ ||
+        R_e > (int) p_max_rows_ || m > (int) p_max_tokens_ || used <= 0 || used > 32 ||
         !xq_up_host || !bounds_host || !from_host || !tok_use_host || !tok_w_host || !ready_ev || !partial_host)
         return false;
     OnDevice on(device_);
     cudaStream_t st = (cudaStream_t) stream_;
-    cudaError_t e = cudaStreamWaitEvent(st, (cudaEvent_t) ready_ev, 0);
-    if (e == cudaSuccess) e = cudaMemcpyAsync(p_bounds_, bounds_host, (size_t) (k_e + 1) * sizeof(int32_t),
-                                              cudaMemcpyHostToDevice, st);
-    if (e == cudaSuccess) e = cudaMemcpyAsync(p_from_, from_host, (size_t) R_e * sizeof(int32_t),
-                                              cudaMemcpyHostToDevice, st);
-    if (e == cudaSuccess) e = cudaMemcpyAsync(p_tok_use_, tok_use_host, (size_t) m * (size_t) used * sizeof(int32_t),
-                                              cudaMemcpyHostToDevice, st);
-    if (e == cudaSuccess) e = cudaMemcpyAsync(p_tok_w_, tok_w_host, (size_t) m * (size_t) used * sizeof(float),
-                                              cudaMemcpyHostToDevice, st);
-    if (e == cudaSuccess) e = cudaMemcpyAsync(p_xq_up_, xq_up_host, xq_up_bytes, cudaMemcpyHostToDevice, st);
+    const bool bucketed = at_host != nullptr && n_buckets > 0 && b_e0 && b_nm && b_max_rows;
+    int n_chunks = k_e;
+    if (bucketed)
+        n_chunks = b_e0[n_buckets - 1] + b_nm[n_buckets - 1];
+    const int64_t* at_dev = (const int64_t*) p_at_[(size_t) il];
+    cudaError_t e = cudaSuccess;
+    void *pu_bounds = p_bounds_, *pu_from = p_from_, *pu_tu = p_tok_use_, *pu_tw = p_tok_w_, *pu_xq = p_xq_up_;
+    void *pu_at = p_at_chunk_;
+    float* partial_dev = nullptr;
+    int buf = 0;
+    cudaStream_t cp_in = (cudaStream_t) cp_h2d_, cp_out = (cudaStream_t) cp_d_;
+    if (bucketed) {
+        if ((size_t) n_chunks > p_at_cap_ || !p_bounds2_[0] || !in_ev_[0]) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        buf = p_buf_seq_++ & 1;
+        pu_bounds = p_bounds2_[buf];
+        pu_from = p_from2_[buf];
+        pu_tu = p_tok_use2_[buf];
+        pu_tw = p_tok_w2_[buf];
+        pu_xq = p_xq_up2_[buf];
+        pu_at = p_at_chunk2_[buf];
+        partial_dev = (float*) p_partial2_[buf];
+        e = cudaStreamWaitEvent(cp_in, (cudaEvent_t) comp_ev_[buf], 0);
+        if (e == cudaSuccess) e = cudaStreamWaitEvent(cp_in, (cudaEvent_t) ready_ev, 0);
+        if (e == cudaSuccess)
+            e = cudaMemcpyAsync(pu_bounds, bounds_host, (size_t) (n_chunks + 1) * sizeof(int32_t),
+                                cudaMemcpyHostToDevice, cp_in);
+        if (e == cudaSuccess)
+            e = cudaMemcpyAsync(pu_from, from_host, (size_t) R_e * sizeof(int32_t), cudaMemcpyHostToDevice, cp_in);
+        if (e == cudaSuccess)
+            e = cudaMemcpyAsync(pu_tu, tok_use_host, (size_t) m * (size_t) used * sizeof(int32_t),
+                                cudaMemcpyHostToDevice, cp_in);
+        if (e == cudaSuccess)
+            e = cudaMemcpyAsync(pu_tw, tok_w_host, (size_t) m * (size_t) used * sizeof(float),
+                                cudaMemcpyHostToDevice, cp_in);
+        if (e == cudaSuccess)
+            e = cudaMemcpyAsync(pu_xq, xq_up_host, xq_up_bytes, cudaMemcpyHostToDevice, cp_in);
+        if (e == cudaSuccess)
+            e = cudaMemcpyAsync(pu_at, at_host, (size_t) n_chunks * sizeof(int64_t), cudaMemcpyHostToDevice, cp_in);
+        if (e == cudaSuccess) e = cudaEventRecord((cudaEvent_t) in_ev_[buf], cp_in);
+        if (e == cudaSuccess) e = cudaStreamWaitEvent(st, (cudaEvent_t) in_ev_[buf], 0);
+        if (e == cudaSuccess) e = cudaStreamWaitEvent(st, (cudaEvent_t) d2h_ev_[buf], 0);
+        at_dev = (const int64_t*) pu_at;
+    } else {
+        e = cudaStreamWaitEvent(st, (cudaEvent_t) ready_ev, 0);
+        if (e == cudaSuccess)
+            e = cudaMemcpyAsync(p_bounds_, bounds_host, (size_t) (n_chunks + 1) * sizeof(int32_t),
+                                cudaMemcpyHostToDevice, st);
+        if (e == cudaSuccess)
+            e = cudaMemcpyAsync(p_from_, from_host, (size_t) R_e * sizeof(int32_t), cudaMemcpyHostToDevice, st);
+        if (e == cudaSuccess)
+            e = cudaMemcpyAsync(p_tok_use_, tok_use_host, (size_t) m * (size_t) used * sizeof(int32_t),
+                                cudaMemcpyHostToDevice, st);
+        if (e == cudaSuccess)
+            e = cudaMemcpyAsync(p_tok_w_, tok_w_host, (size_t) m * (size_t) used * sizeof(float),
+                                cudaMemcpyHostToDevice, st);
+        if (e == cudaSuccess) e = cudaMemcpyAsync(p_xq_up_, xq_up_host, xq_up_bytes, cudaMemcpyHostToDevice, st);
+        partial_dev = (float*) p_up_out_;
+    }
     bool ok = e == cudaSuccess;
+    if (ok && bucketed) {
+        for (int b = 0; b < n_buckets && ok; ++b) {
+            const int be = b_e0[b], bn = b_nm[b], bm = b_max_rows[b];
+            ok = kernels::gemm_iq_i8_grouped((int) L.gu_type, (const void*) arena_, 0, n_ff_, p_ein_, pu_xq, m,
+                                             (const int32_t*) pu_bounds + be, bn, bm, nullptr, (float*) p_up_out_, n_ff_,
+                                             st, (const int32_t*) pu_from, at_dev + be);
+        }
+    } else if (ok) {
+        ok = kernels::gemm_iq_i8_grouped((int) L.gu_type, (const void*) arena_, 0, n_ff_, p_ein_, pu_xq, m,
+                                         (const int32_t*) pu_bounds, k_e, max_rows_e, nullptr, (float*) p_up_out_, n_ff_,
+                                         st, (const int32_t*) pu_from, at_dev);
+    }
     if (ok)
-        ok = kernels::gemm_iq_i8_grouped((int) L.gu_type, (const void*) arena_, 0, n_ff_, p_ein_, p_xq_up_, m,
-                                         (const int32_t*) p_bounds_, k_e, max_rows_e, nullptr, (float*) p_up_out_, n_ff_,
-                                         st, (const int32_t*) p_from_, (const int64_t*) p_at_[(size_t) il]);
-    if (ok) relu2_clamp_rows((const float*) p_up_out_, (float*) p_up_out_, n_ff_, R_e, L.relu_clamp, st);
-    if (ok)
-        kernels::gemm_iq_i8_quantize((const float*) p_up_out_, nullptr, n_ff_, R_e, n_ff_, p_xq_down_, st);
-    if (ok)
+        nemochonk_quantize_relu2_clamp((const float*) p_up_out_, n_ff_, R_e, n_ff_, p_xq_down_, L.relu_clamp, st);
+    if (ok && bucketed) {
+        for (int b = 0; b < n_buckets && ok; ++b) {
+            const int be = b_e0[b], bn = b_nm[b], bm = b_max_rows[b];
+            ok = kernels::gemm_iq_i8_grouped((int) L.d_type, (const void*) ((const uint8_t*) arena_ + L.gu2()), 0,
+                                             p_eout_, n_ff_, p_xq_down_, R_e, (const int32_t*) pu_bounds + be, bn, bm,
+                                             nullptr, (float*) p_down_out_, p_eout_, st, nullptr, at_dev + be);
+        }
+    } else if (ok) {
         ok = kernels::gemm_iq_i8_grouped((int) L.d_type, (const void*) ((const uint8_t*) arena_ + L.gu2()), 0, p_eout_,
-                                         n_ff_, p_xq_down_, R_e, (const int32_t*) p_bounds_, k_e, max_rows_e, nullptr,
-                                         (float*) p_down_out_, p_eout_, st, nullptr, (const int64_t*) p_at_[(size_t) il]);
-    // Sum this card's rows per token; p_up_out_ is free once down has read its quantized input, so reuse it for the
-    // [m][eout] partial sums copied back (far fewer bytes than the R_e rows over this card's slow PCIe link).
-    float* const partial_dev = (float*) p_up_out_;
+                                         n_ff_, p_xq_down_, R_e, (const int32_t*) pu_bounds, k_e, max_rows_e, nullptr,
+                                         (float*) p_down_out_, p_eout_, st, nullptr, at_dev);
+    }
+    if (bucketed) {
+        if (ok)
+            nemochonk_ecard_sum_rows(partial_dev, (const float*) p_down_out_, (const int32_t*) pu_tu,
+                                     (const float*) pu_tw, m, used, p_eout_, R_e, st);
+        if (ok && cudaEventRecord((cudaEvent_t) comp_ev_[buf], st) != cudaSuccess) ok = false;
+        if (ok && cudaStreamWaitEvent(cp_out, (cudaEvent_t) comp_ev_[buf], 0) != cudaSuccess) ok = false;
+        if (ok && cudaMemcpyAsync(partial_host, partial_dev, (size_t) m * (size_t) p_eout_ * sizeof(float),
+                                  cudaMemcpyDeviceToHost, cp_out) != cudaSuccess)
+            ok = false;
+        if (ok && cudaEventRecord((cudaEvent_t) d2h_ev_[buf], cp_out) != cudaSuccess) ok = false;
+        if (!ok) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        return true;
+    }
     if (ok)
-        nemochonk_ecard_sum_rows(partial_dev, (const float*) p_down_out_, (const int32_t*) p_tok_use_,
-                                 (const float*) p_tok_w_, m, used, p_eout_, R_e, st);
+        nemochonk_ecard_sum_rows(partial_dev, (const float*) p_down_out_, (const int32_t*) pu_tu,
+                                 (const float*) pu_tw, m, used, p_eout_, R_e, st);
     if (ok && e == cudaSuccess)
         e = cudaMemcpyAsync(partial_host, partial_dev, (size_t) m * (size_t) p_eout_ * sizeof(float),
                             cudaMemcpyDeviceToHost, st);
@@ -356,6 +503,28 @@ void ExpertCard::sync() {
     OnDevice on(device_);
     if (stream_) cudaStreamSynchronize((cudaStream_t) stream_);
     pending_ = 0;
+}
+
+void ExpertCard::record_event(void*& ev) {
+    if (!stream_) return;
+    OnDevice on(device_);
+    if (!ev) {
+        cudaEvent_t e = nullptr;
+        ck(cudaEventCreateWithFlags(&e, cudaEventDisableTiming), "--expert-gpu event");
+        ev = e;
+    }
+    ck(cudaEventRecord((cudaEvent_t) ev, (cudaStream_t) stream_), "--expert-gpu event");
+}
+
+void ExpertCard::record_batch_done(void*& ev) {
+    if (!cp_d_) return;
+    OnDevice on(device_);
+    if (!ev) {
+        cudaEvent_t e = nullptr;
+        ck(cudaEventCreateWithFlags(&e, cudaEventDisableTiming), "--expert-gpu event");
+        ev = e;
+    }
+    ck(cudaEventRecord((cudaEvent_t) ev, (cudaStream_t) cp_d_), "--expert-gpu event");
 }
 
 void ExpertCard::finish_into(float* rows) {

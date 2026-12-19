@@ -72,7 +72,14 @@ public:
     bool prompt_start(const Layer& L, int il, int m, int k_e, int R_e, int max_rows_e, const void* xq_up_host,
                       size_t xq_up_bytes, const int32_t* bounds_host, const int32_t* from_host,
                       const int32_t* tok_use_host, const float* tok_w_host, int used, void* ready_ev,
-                      float* partial_host);
+                      float* partial_host, const int64_t* at_host = nullptr, int n_buckets = 0,
+                      const int* b_e0 = nullptr, const int* b_nm = nullptr, const int* b_max_rows = nullptr);
+    /// Host arena byte offset of the ei-th held expert of layer il (ascending expert ids), or -1.
+    int64_t prompt_at_host(int il, int ei) const {
+        return il >= 0 && il < (int) p_at_host_.size() && ei >= 0 && ei < (int) p_at_host_[(size_t) il].size()
+                   ? p_at_host_[(size_t) il][(size_t) ei]
+                   : -1;
+    }
 
     /// Starts n jobs of layer il for m rows: x is the rows' expert input (n_embd floats a row, pinned host memory, as
     /// the CPU's experts read it).  The activation is the layer's: SiTU when situ_beta > 0, else GELU when gelu, else
@@ -84,6 +91,10 @@ public:
     void finish_into(float* rows);
     /// Synchronizes stream_ without touching output rows (used during doorbell unwind).
     void sync();
+    /// Records `ev` (an event on this process's device) on this card's stream after the work launched so far.
+    void record_event(void*& ev);
+    /// Records `ev` after the bucketed prompt_start() chunks' D2H copies (the copy-out stream).
+    void record_batch_done(void*& ev);
 
 private:
     int device_ = 0, n_layer_ = 0, n_expert_ = 0, n_embd_ = 0, n_ff_ = 0;
@@ -104,8 +115,27 @@ private:
     std::vector<int> p_e0_, p_cnt_;
     std::vector<std::vector<int>> p_ids_;
     std::vector<int64_t*> p_at_;
+    std::vector<std::vector<int64_t>> p_at_host_;
+    void* p_at_chunk_ = nullptr;
+    size_t p_at_cap_ = 0;
     void *p_xq_up_ = nullptr, *p_up_out_ = nullptr, *p_xq_down_ = nullptr, *p_down_out_ = nullptr;
     void *p_bounds_ = nullptr, *p_from_ = nullptr, *p_tok_use_ = nullptr, *p_tok_w_ = nullptr;
+    // Bucketed prompt_start: two input buffers and two partial-sum buffers, so H2D, compute and the D2H copy of the
+    // partial sums pipeline across chunks on their own streams.
+    void* p_xq_up2_[2] = {};
+    void* p_bounds2_[2] = {};
+    void* p_from2_[2] = {};
+    void* p_tok_use2_[2] = {};
+    void* p_tok_w2_[2] = {};
+    void* p_at_chunk2_[2] = {};
+    void* p_partial2_[2] = {};
+    void* cp_h2d_ = nullptr;
+    void* cp_d_ = nullptr;
+    void* in_ev_[2] = {};
+    void* comp_ev_[2] = {};
+    void* d2h_ev_[2] = {};
+    int p_buf_seq_ = 0;
+    size_t p_chunk_cap_ = 0;
     size_t p_max_rows_ = 0, p_max_tokens_ = 0;
     int p_ein_ = 0, p_eout_ = 0, p_nff_ = 0;
     bool p_ready_ = false;

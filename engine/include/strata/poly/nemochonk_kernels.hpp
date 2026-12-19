@@ -19,6 +19,16 @@ void hc_static_read(const float* r, const float* w, float* tmp, const float* nor
 void hc_static_write(const float* update, const float* write_w, const float* mix, float* r, int n_embd, int rows,
                      int hc, void* stream);
 
+/// Two hyper-connection reads of the same r in one pass (outA = rms(sum_h wA[h]*r[h], normA), outB likewise):
+/// one read of the three streams instead of two.
+void hc_static_read2(const float* r, const float* wA, const float* wB, const float* normA, const float* normB,
+                     float* outA, float* outB, int n_embd, int rows, int hc, float eps, void* stream);
+
+/// Hyper-connection write in place on r, then a read of the updated streams into out in the same kernel (the write
+/// and the following read of the same row share one pass over the streams).
+void hc_static_write_read(const float* update, const float* write_w, const float* mix, float* r, const float* wRead,
+                          const float* norm, float* out, int n_embd, int rows, int hc, float eps, void* stream);
+
 /// The gated delta-product recurrence layer on n rows.  q/k/v are the projections (q h*d, k r*h*d in update-major
 /// [update][head][dim], v r*h*v in update-major order); alpha (h a row), beta (r*h a row, update-major), conv_w
 /// (4 per channel), a and dt_b (h) and gate_proj (h*v a row) are the layer's weights or projections; conv_state is
@@ -70,6 +80,15 @@ void nemochonk_set_i32_pair(int32_t* dst, int32_t a, int32_t b, void* stream);
 /// (single-up prompt experts: weighted sum of an expert's down projection per token).
 void nemochonk_moe_sum_add(const float* down, const int32_t* tok_use, const float* tok_w, float* out, int tokens,
                            int used, int width, void* stream);
+void nemochonk_moe_sum_add_range(const float* down, const int32_t* tok_use, const float* tok_w, float* out, int tokens,
+                                 int used, int width, int rowbase, int nrows, void* stream);
+void nemochonk_moe_add_mapped(float* dst, const float* src_mapped_host, int64_t n, void* stream);
+void nemochonk_moe_sum_add_csr(const float* down, const int32_t* tok_ids, const int32_t* offs,
+                               const int32_t* ent_row, const float* ent_w, float* out, int ntokens, int width,
+                               void* stream);
+// relu^2 clamp then i8m_quantize4-format quantization (same numbers as relu2_clamp_rows + gemm_iq_i8_quantize).
+void nemochonk_quantize_relu2_clamp(const float* x, int64_t ld, int64_t rows, int K, void* xq, float clamp,
+                                    void* stream);
 /// Per-token partial sums of the second card's expert rows (rows [0, ec_rows) of the grouped order):
 /// partial[t*width + c] = sum_k, tok_use[t*used + k] < ec_rows of tok_w[...] * down[row*width + c].
 void nemochonk_ecard_sum_rows(float* partial, const float* down, const int32_t* tok_use, const float* tok_w, int tokens,

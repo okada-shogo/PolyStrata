@@ -568,6 +568,8 @@ bool DenseTc::ensure_q8_wscale(size_t bytes, void* stream) noexcept {
         q8_wscale_ = nullptr;
         q8_wscale_bytes_ = 0;
     }
+    q8_sc_n_ = 0;
+    q8_sc_used_ = 0;
     size_t free_b = 0, total_b = 0;
     if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b < bytes + kVramHeadroomBytes) {
         (void) cudaGetLastError();
@@ -580,6 +582,8 @@ bool DenseTc::ensure_q8_wscale(size_t bytes, void* stream) noexcept {
     }
     q8_wscale_ = static_cast<uint16_t*>(p);
     q8_wscale_bytes_ = bytes;
+    q8_sc_n_ = 0;
+    q8_sc_used_ = 0;
     return true;
 }
 
@@ -641,6 +645,8 @@ void DenseTc::release() noexcept {
         q8_wscale_ = nullptr;
         q8_wscale_bytes_ = 0;
     }
+    q8_sc_n_ = 0;
+    q8_sc_used_ = 0;
 }
 
 bool DenseTc::mul_prepared(void* blas, int ggml_type, const void* w, float scale,
@@ -688,24 +694,67 @@ bool DenseTc::mul_q8_planes_multi(const void* const* ws, const float* scales, co
     if (!ws || !scales || !n_outs || !ys || !x || n_seg < 1 || n_seg > prefill_q8::kMaxSegments) return false;
     if (n < 32 || n_in < 64 || (n_in % 32) != 0) return false;
 
-    size_t off[prefill_q8::kMaxSegments];
+    size_t plane[prefill_q8::kMaxSegments];
     size_t total_sc = 0;
     for (int i = 0; i < n_seg; ++i) {
-        if (!ws[i] || !ys[i] || n_outs[i] < 32) return false;
-        total_sc = (total_sc + 15u) & ~size_t(15u);
-        off[i] = total_sc;
-        total_sc += prefill_q8::scale_plane_bytes(n_outs[i], n_in);
+        if (!ws[i] || !ys[i] || n_outs[i] < 1) return false;
+        plane[i] = (prefill_q8::scale_plane_bytes(n_outs[i], n_in) + 15u) & ~size_t(15u);
+        total_sc += plane[i];
     }
     const size_t need_act = prefill_q8::act_bytes(n, n_in);
-    if (!ensure_q8_act(need_act, stream) || !ensure_q8_wscale(total_sc, stream)) return false;
-
+    if (!ensure_q8_act(need_act, stream)) return false;
+    if (!q8_wscale_ || q8_wscale_bytes_ < total_sc) {
+        if (!ensure_q8_wscale(total_sc, stream)) return false;
+    }
+    // Transposed weight scales are identical for every prompt pack of a layer (packs run a layer at a time): keep
+    // them in the reserved scale pool keyed by weight pointer instead of transposing all weights on every call.
+    Q8ScaleEnt* ent[prefill_q8::kMaxSegments] = {};
+    bool is_new[prefill_q8::kMaxSegments] = {};
+    int hits = 0;
+    for (int i = 0; i < n_seg; ++i)
+        for (int e = 0; e < q8_sc_n_; ++e)
+            if (q8_sc_ent_[e].w == ws[i] && q8_sc_ent_[e].n_out == n_outs[i] && q8_sc_ent_[e].n_in == n_in) {
+                ent[i] = &q8_sc_ent_[e];
+                ++hits;
+                break;
+            }
+    if (hits < n_seg) {
+        size_t miss = 0;
+        for (int i = 0; i < n_seg; ++i)
+            if (!ent[i]) miss += plane[i];
+        if (q8_sc_used_ + miss > q8_wscale_bytes_) {
+            q8_sc_n_ = 0;
+            q8_sc_used_ = 0;
+            for (int i = 0; i < n_seg; ++i) ent[i] = nullptr;
+            if (miss > q8_wscale_bytes_ && !ensure_q8_wscale(miss, stream)) return false;
+        }
+        for (int i = 0; i < n_seg; ++i)
+            if (!ent[i]) {
+                if (q8_sc_n_ >= 32 || q8_sc_used_ + plane[i] > q8_wscale_bytes_) {
+                    q8_sc_n_ = 0;
+                    q8_sc_used_ = 0;
+                    if (!ensure_q8_wscale(plane[i], stream)) return false;
+                }
+                Q8ScaleEnt& ne = q8_sc_ent_[q8_sc_n_++];
+                ne.w = ws[i];
+                ne.n_out = n_outs[i];
+                ne.n_in = n_in;
+                ne.off = q8_sc_used_;
+                q8_sc_used_ += plane[i];
+                ent[i] = &ne;
+                is_new[i] = true;
+            }
+    }
     prefill_q8::quantize_f32(x, n, n_in, n_in, q8_act_, stream);
     prefill_q8::Segment segs[prefill_q8::kMaxSegments];
     uint8_t* sc_base = reinterpret_cast<uint8_t*>(q8_wscale_);
     for (int i = 0; i < n_seg; ++i) {
-        uint16_t* sc_t = reinterpret_cast<uint16_t*>(sc_base + off[i]);
-        prefill_q8::transpose_scales(prefill_q8::q8_planes_scales(ws[i], n_outs[i], n_in),
-                                     n_outs[i], n_in, sc_t, stream);
+        uint16_t* sc_t = reinterpret_cast<uint16_t*>(sc_base + ent[i]->off);
+        if (is_new[i]) {
+            prefill_q8::transpose_scales(prefill_q8::q8_planes_scales(ws[i], n_outs[i], n_in), n_outs[i], n_in,
+                                         sc_t, stream);
+            // A reset above may have invalidated pointers into the array; keep lookups by index for later calls.
+        }
         segs[i] = {static_cast<const int8_t*>(ws[i]), n_outs[i], sc_t, ys[i], n_outs[i], scales[i]};
     }
     return prefill_q8::gemm_segmented(segs, n_seg, n_in, q8_act_, n, prefill_q8::Epilogue::Store, stream);

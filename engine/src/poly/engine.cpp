@@ -34,6 +34,7 @@
 #include "hc_fp8.hpp"
 #include "moe_mxfp8.hpp"
 #include "prefill_q8_gemm.hpp"
+#include "strata/quant/act.hpp"
 #include "wide_mmvq.hpp"
 #endif
 #include "mmq.hpp"
@@ -5387,6 +5388,22 @@ Dev Engine::upload_as(const TensorInfo* t, const std::string& name, int64_t n_in
 #else
     if (want == kHcFp8) want = kAnyMat;
 #endif
+    if (want == kQ8 && t->type == 8u) want = kAnyMat;
+    if (want == kQ8 && !fix && t->type == kTypeF32 && (n_in % 32) == 0) {
+        const size_t rowb = (size_t) (n_in / 32) * 34u;
+        const size_t outq = rowb * (size_t) n_out;
+        const Dev d{dense_ ? dense_ + dense_at_ : nullptr, 8u, (int) n_in, (int) n_out};
+        dense_at_ += pad(outq) + kTail;
+        if (!dense_) return d;
+        if (dense_at_ > dense_bytes_) throw std::logic_error("the dense arena is too small for " + t->name);
+        const float* src = (const float*) home(*t).data(*t);
+        std::vector<uint8_t> q(outq);
+        for (int64_t r = 0; r < n_out; ++r)
+            strata::quant::quantize_q8_0_ref(src + (size_t) r * (size_t) n_in, q.data() + (size_t) r * rowb,
+                                             n_in);
+        h2d(d.p, q.data(), outq);
+        return d;
+    }
     if (want == kGuessMat) want = kAnyMat;
     const bool as_is = !fix && ((t->type == kTypeF32 && want != kExactBF16) ||
                                 (want != kF32 && t->type == kTypeBF16) ||
@@ -7530,11 +7547,18 @@ int Engine::grow_cache(size_t bytes, bool later) {
     if (!vmm_ || !exp_) return 0;
     // As shrink_cache(): a frozen answer's cache does not change under it.
     if (freeze_experts_) return 0;
+    const bool gtrace = std::getenv("STRATA_SU_TRACE") != nullptr;
+    const auto gnow = [] { return std::chrono::steady_clock::now(); };
+    const auto gms = [](std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) {
+        return std::chrono::duration<double, std::milli>(b - a).count();
+    };
+    const auto gt0 = gnow();
     const bool was_all_cached = all_cached();
     later = later && n_swap_ > 0;
     settle_swaps();
     sync_st("the expert cache");
     if (swap_st_) ck(cudaStreamSynchronize(cs(swap_st_)), "the expert cache");
+    const auto gt1 = gnow();
     const bool use_async_loan =
 #if defined(STRATA_GPU_METAL)
         false;
@@ -7564,6 +7588,7 @@ int Engine::grow_cache(size_t bytes, bool later) {
         }
     }
     if (cands.empty()) return 0;
+    const auto gt2 = gnow();
     const size_t old_mapped = arena_.mapped;
     bool newly_zeroed = false;
 #if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
@@ -7583,6 +7608,7 @@ int Engine::grow_cache(size_t bytes, bool later) {
         }
     }
     if (arena_.mapped < exp_at_ + kTail) return 0;
+    const auto gt3 = gnow();
     if (newly_zeroed) {
         if (old_mapped > exp_at_) zero_vram(exp_ + exp_at_, old_mapped - exp_at_);
     } else {
@@ -7619,6 +7645,7 @@ int Engine::grow_cache(size_t bytes, bool later) {
     }
     std::sort(taken.begin(), taken.end(),
               [](const Cand& a, const Cand& b) { return a.il != b.il ? a.il < b.il : a.e < b.e; });
+    const auto gt4 = gnow();
     std::vector<std::pair<int, int>> to_give;
     for (const Cand& c : taken) {
         Layer& L = layers_[(size_t) c.il];
@@ -7657,11 +7684,18 @@ int Engine::grow_cache(size_t bytes, bool later) {
         sync_st("the expert cache");   // h2d() on st_ reads mirror buffers before they return to mirror_spare_
         for (const auto& [il, e] : to_give) mirror_give(il, e);
     }
+    const auto gt5 = gnow();
     staged_il_ = -1;
     ring_il_ = -1;
     drop_ring_next();
     held_is_budget();
     if (was_all_cached != all_cached()) invalidate_card_moe_graphs();
+    if (gtrace) {
+        const auto gt6 = gnow();
+        std::fprintf(stderr, "SUTRACE_GC sync=%.1f cands=%.1f map=%.1f sort=%.1f h2d=%.1f post=%.1f total=%.1f taken=%d mapped=%.1fMiB\n",
+                     gms(gt0, gt1), gms(gt1, gt2), gms(gt2, gt3), gms(gt3, gt4), gms(gt4, gt5),
+                     gms(gt5, gt6), gms(gt0, gt6), (int) taken.size(), double(arena_.mapped) / 1048576.0);
+    }
     return (int) taken.size();
 }
 
@@ -9331,8 +9365,9 @@ void Engine::load(const Options& o) {
         const char* keep = std::getenv("STRATA_POLY_DENSE_TC_KEEP");
         const bool keep_q4 = (ga && (ga->s == "qwen4exp" || ga->s == "nemochonk")) && !(keep && keep[0] == '0');
         dense_tc_ = std::make_unique<DenseTc>(keep_q4);
-        // NemoChonk's dense matrices run the direct raw Q8_0 path (no q8_planes scale plane): keep only a tiny cap.
-        if (ga && ga->s == "nemochonk") dense_tc_->cap_q8_scale(16);
+        // NemoChonk's dense Q8_0 tensors are repacked in place to q8_planes.  The kept scale plane covers every prompt
+        // matrix (up to 8 MiB a plane) but not the 50 MiB output-head plane, which only runs a few tokens at a time.
+        if (ga && ga->s == "nemochonk") dense_tc_->cap_q8_scale(4u << 20);
     }
     if (prefill_fast_enabled() && !opt_.dump && opt_.prompt_batch == 1024 && opt_.max_context >= 2048) {
         size_t free_b = 0, total_b = 0;
@@ -11855,7 +11890,7 @@ void Engine::lin(const Dev& w, const float* x, float* y, int n, const void* xq, 
 
 void Engine::lin_multi(const Dev* const* ws, float* const* ys, int count, const float* x, int n) {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
-    if (count > 0 && count <= (int) prefill_q8::kMaxDecodeMats && x) {
+    if (count > 0 && x) {
         const int n_in = (int) ws[0]->n_in;
         bool all_planes = true, all_q80 = true;
         for (int i = 0; i < count; ++i) {
@@ -11876,7 +11911,8 @@ void Engine::lin_multi(const Dev* const* ws, float* const* ys, int count, const 
             }
             if (dense_tc_->mul_q8_planes_multi(wp, sc, no, ys, count, n_in, x, n, st_)) return;
         }
-        if (all_planes && n < 32 && q8_ && (size_t) n <= (size_t) rows_) {
+        if (all_planes && n < 32 && count <= (int) prefill_q8::kMaxDecodeMats && q8_ &&
+            (size_t) n <= (size_t) rows_) {
             kernels::native_quantize_q8_1(x, q8_, n_in * n, 1, st_);
             prefill_q8::DecodeMat dm[prefill_q8::kMaxDecodeMats];
             for (int i = 0; i < count; ++i)
@@ -11884,9 +11920,9 @@ void Engine::lin_multi(const Dev* const* ws, float* const* ys, int count, const 
             prefill_q8::mmvq_multi(dm, count, q8_, n_in, n, st_);
             return;
         }
-        if (all_q80 && n >= kStageRows && count <= 3 && dense_tc_ && !recording_) {
-            const void* wp[3] = {nullptr, nullptr, nullptr};
-            int no[3] = {0, 0, 0};
+        if (all_q80 && n >= kStageRows && count <= (int) prefill_q8::kMaxSegments && dense_tc_ && !recording_) {
+            const void* wp[prefill_q8::kMaxSegments] = {};
+            int no[prefill_q8::kMaxSegments] = {};
             for (int i = 0; i < count; ++i) {
                 wp[i] = ws[i]->p;
                 no[i] = (int) ws[i]->n_out;
@@ -12300,8 +12336,11 @@ void Engine::moe_router(const Layer& L, int n) {
 #endif
     if (!ahead && !router_rows_to_host(n)) return;
     if (L.single_up && n >= 64) {
-        nemochonk_copy_router((float*) h_rl_dev_, rl_, (float*) h_x_dev_, xn_, (int) (n * n_expert_),
-                              (int) (n * L.exp_in_width(n_embd_)), st_);
+        if (su_batch_read_)
+            nemochonk_copy_router((float*) h_rl_dev_, rl_, nullptr, nullptr, (int) (n * n_expert_), 0, st_);
+        else
+            nemochonk_copy_router((float*) h_rl_dev_, rl_, (float*) h_x_dev_, xn_, (int) (n * n_expert_),
+                                  (int) (n * L.exp_in_width(n_embd_)), st_);
         ck(cudaEventRecord((cudaEvent_t) ev_router_, cs(st_)), "router event");
         return;
     }
@@ -13606,7 +13645,7 @@ bool Engine::su_ensure_buffers() {
     size_t margin = 64ull << 20;
     if (free_b < slots2_full + scratch_total(cap_tokens) + margin) {
         try {
-            shrink_cache(std::max<size_t>(1, arena_.mapped));
+            shrink_cache(slots2_full + scratch_total(cap_tokens) + margin - free_b);
         } catch (...) {
         }
         (void) cudaMemGetInfo(&free_b, &total_b);
@@ -13636,7 +13675,7 @@ bool Engine::su_ensure_buffers() {
         slots_total = slots2_deg;
         if (free_b < slots_total + scratch_total(cap_tokens) + margin) {
             try {
-                shrink_cache(std::max<size_t>(1, arena_.mapped));
+                shrink_cache(slots_total + scratch_total(cap_tokens) + margin - free_b);
             } catch (...) {
             }
             (void) cudaMemGetInfo(&free_b, &total_b);
@@ -14040,6 +14079,1016 @@ void Engine::su_layer_done(int il) {
 // the ordinary cached-expert path, where that VRAM is worth a cache of the experts the prompt/run used most.  On the
 // first small call after a prompt, give the slots and their scratch back and grow the cache into the freed VRAM.
 // su_buffers_ready_ = false makes the next prompt allocate them again (shrinking the cache as it did the first time).
+// Batched single-up prompt path: every pack of the read runs its head and shared expert per pack as before, with the
+// routed input (xn_) and shared output kept in VRAM; the routed experts of the whole read then run together as expert
+// groups streamed from the host mirror (double buffered, the second card's experts on its own stream), and each pack's
+// tail finishes after the expert sums.  The expert cache stays mostly resident, and every expert's weights are read
+// once a layer instead of once a pack.
+bool Engine::su_batch_prepare_read(int all_tokens) {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
+    (void) all_tokens;
+    return false;
+#else
+    const auto bfail = [&](const char* why, long long a = 0, long long b = 0, long long c = 0) {
+        if (su_trace_on()) std::fprintf(stderr, "SUTRACE_BATCH_FAIL %s a=%lld b=%lld c=%lld\n", why, a, b, c);
+        return false;
+    };
+    if (all_tokens <= 0 || !arch_shared_out_) return bfail("arg");
+    if (su_buffers_ready_) release_su_for_decode();
+    su_batch_read_ = false;
+    int max_ein = 0, max_eout = 0;
+    size_t gu_max = 0, dn_max = 0;
+    bool any = false;
+    for (const Layer& LL : layers_) {
+        if (!LL.moe || !LL.single_up) continue;
+        any = true;
+        max_ein = std::max(max_ein, LL.exp_in_width(n_embd_));
+        max_eout = std::max(max_eout, LL.exp_out_width(n_embd_));
+        gu_max = std::max(gu_max, (size_t) LL.gu_bytes);
+        dn_max = std::max(dn_max, (size_t) LL.d_bytes);
+    }
+    if (!any || max_ein <= 0 || max_eout <= 0 || n_ff_exp_ <= 0 || n_used_ <= 0 || n_used_ > kMaxUsed) return bfail("geom", max_ein, max_eout, n_ff_exp_);
+    static const int g_env = [] {
+        const char* v = std::getenv("STRATA_SU_BATCH_G");
+        return v && *v ? std::max(1, std::min(64, std::atoi(v))) : 16;
+    }();
+    su_batch_g_ = g_env;
+    su_batch_gu_max_ = gu_max;
+    su_batch_dn_max_ = dn_max;
+    // The second card's prompt scratch takes as many rows of experts as its 256 MiB reserve holds (8192 rows of
+    // 4096-wide float products), so a prompt's second-card experts go in a few large row-bounded chunks instead of
+    // 512-token pieces: the weights are read once a chunk, and the GEMM tiles fill.
+    int chunk_tokens = 4096, max_rows_ec = 8192;
+    su_batch_ec_ok_ = false;
+    if (ecard_) {
+        bool ok = false;
+        const int ct_try[5] = {4096, 4096, 2048, 1024, 512};
+        const int mr_try[5] = {12288, 8192, 6144, 4096, 5120};
+        for (int a = 0; a < 5 && !ok; ++a) {
+            ok = ecard_->prompt_ensure(mr_try[a], ct_try[a], max_ein, max_eout, n_ff_exp_);
+            if (ok) {
+                chunk_tokens = ct_try[a];
+                max_rows_ec = mr_try[a];
+            }
+        }
+        su_batch_ec_ok_ = ok;
+        if (!ok) return bfail("ecard_prompt_ensure", chunk_tokens, max_ein, n_ff_exp_);
+    }
+    su_ec_chunk_tokens_ = chunk_tokens;
+    su_ec_max_rows_ = max_rows_ec;
+    const auto up256 = [](size_t x) { return (x + 255) & ~size_t(255); };
+    if (su_batch_ec_ok_) {
+        if (su_ec_tokens_cap_ < all_tokens || !su_ec_host_ || su_ec_lrows_ != max_rows_ec ||
+            su_ec_ltokens_ != chunk_tokens) {
+            const int cap_tokens = std::max(all_tokens, su_ec_tokens_cap_);
+            const int by_tok = (cap_tokens + chunk_tokens - 1) / chunk_tokens;
+            const int by_rows = (int) (((size_t) cap_tokens * (size_t) n_used_) /
+                                       (size_t) std::max(1, max_rows_ec - n_used_) + 1);
+            const int nch = std::max(by_tok, by_rows) + 1;
+            const size_t chunk_cap = (size_t) n_expert_ + (size_t) max_rows_ec / 128 + 64;
+            const size_t sz_b = up256((chunk_cap + 1) * sizeof(int32_t));
+            const size_t sz_fr = up256((size_t) max_rows_ec * sizeof(int32_t));
+            const size_t tok_ints = (size_t) chunk_tokens * (size_t) n_used_;
+            const size_t sz_tu = up256(tok_ints * sizeof(int32_t));
+            const size_t sz_tw = up256(tok_ints * sizeof(float));
+            const size_t sz_at = up256((chunk_cap + 1) * sizeof(int64_t));
+            const size_t sz_xq = up256((size_t) chunk_tokens * (size_t) max_ein * 5 / 4 + 256);
+            const size_t chunk_stride = sz_b + sz_fr + sz_tu + sz_tw + sz_at + sz_xq;
+            const size_t total = (size_t) nch * chunk_stride + up256((size_t) cap_tokens * (size_t) max_eout * sizeof(float));
+            void* nh = hmalloc(total, "single-up batch ecard staging", true);
+            if (su_ec_host_) hfree(su_ec_host_);
+            su_ec_host_ = nh;
+            ck(cudaHostGetDevicePointer(&su_ec_hdev_, nh, 0), "single-up batch ecard staging view");
+            su_ec_host_bytes_ = total;
+            su_ec_tokens_cap_ = cap_tokens;
+            su_ec_max_chunks_ = nch;
+            su_ec_chunk_stride_ = chunk_stride;
+            su_ec_fo_bounds_ = 0;
+            su_ec_fo_from_ = sz_b;
+            su_ec_fo_tok_use_ = sz_b + sz_fr;
+            su_ec_fo_tok_w_ = sz_b + sz_fr + sz_tu;
+            su_ec_fo_at_ = sz_b + sz_fr + sz_tu + sz_tw;
+            su_ec_fo_xq_ = sz_b + sz_fr + sz_tu + sz_tw + sz_at;
+            su_ec_off_partial_ = (size_t) nch * chunk_stride;
+            su_ec_xq_bytes_ = (size_t) chunk_tokens * (size_t) max_ein * 5 / 4;
+            su_ec_rows_chunk_ = (size_t) max_rows_ec;
+            su_ec_lrows_ = max_rows_ec;
+            su_ec_ltokens_ = chunk_tokens;
+        }
+    }
+    size_t ws_floats = 0;
+    float* ws = prompt_moe_workspace(&ws_floats);
+    const size_t ws_bytes = ws ? ws_floats * sizeof(float) : 0;
+    if (!ws || ws_bytes < 65536) return bfail("ws", (long long) ws_bytes, (long long) ws_floats);
+    const size_t xq_all_bytes = up256((size_t) all_tokens * (size_t) max_ein * 5 / 4 + 256);
+    if (xq_all_bytes + 4096 >= ws_bytes) return bfail("ws_size", (long long) ws_bytes, (long long) xq_all_bytes);
+    const size_t avail = ws_bytes - xq_all_bytes;
+    const size_t per_row = (size_t) n_ff_exp_ * 4 + (size_t) n_ff_exp_ * 5 / 4 + (size_t) max_eout * 4;
+    int rcap = (int) ((avail > 2048 ? avail - 2048 : 0) / per_row);
+    if (rcap < 32) return bfail("rcap", rcap, (long long) avail, (long long) per_row);
+    const int max_rows_any = all_tokens * n_used_;
+    if (rcap > max_rows_any) rcap = max_rows_any;
+    size_t up_b = 0, xqdn_b = 0, dn_b = 0;
+    for (;;) {
+        up_b = up256((size_t) rcap * (size_t) n_ff_exp_ * 4 + 256);
+        xqdn_b = up256((size_t) rcap * (size_t) n_ff_exp_ * 5 / 4 + 256);
+        dn_b = up256((size_t) rcap * (size_t) max_eout * 4 + 256);
+        if (up_b + xqdn_b + dn_b <= avail || rcap <= 32) break;
+        rcap = rcap * 9 / 10;
+    }
+    if (up_b + xqdn_b + dn_b > avail) return bfail("ws_align", rcap, (long long) up_b+(long long)xqdn_b+(long long)dn_b, (long long) avail);
+    uint8_t* wsb = (uint8_t*) ws;
+    su_batch_all_x_ = nullptr;
+    su_batch_ws_upout_ = wsb;
+    su_batch_ws_xqdn_ = wsb + up_b;
+    su_batch_ws_down_ = wsb + up_b + xqdn_b;
+    su_batch_ws_xqall_ = wsb + avail;
+    su_batch_ws_bytes_ = ws_bytes;
+    su_batch_rcap_ = rcap;
+    const size_t allx_bytes = up256((size_t) all_tokens * (size_t) max_ein * sizeof(float));
+    const size_t shared_bytes = (size_t) all_tokens * (size_t) n_embd_ * sizeof(float);
+    const size_t fo_bytes = (size_t) all_tokens * (size_t) max_eout * sizeof(float);
+    const size_t xq_chunk_stride = up256((size_t) chunk_tokens * (size_t) max_ein * 5 / 4 + 256);
+    // One quantized-activation device buffer, reused by the chunks in stream order (each quantize reads all_x and
+    // copies its chunk to host before the next quantize overwrites it).
+    const size_t ecxq_bytes = su_batch_ec_ok_ ? xq_chunk_stride : 0;
+    const size_t bounds_ent = 4 * (size_t) n_expert_ + 4096 + (size_t) all_tokens * 2;
+    const size_t bounds_bytes = bounds_ent * sizeof(int32_t);
+    const size_t from_bytes = ((size_t) all_tokens * (size_t) n_used_ + 256) * sizeof(int32_t);
+    const size_t tok_use_bytes = ((size_t) all_tokens * (size_t) n_used_ + 256) * sizeof(int32_t);
+    const size_t tok_w_bytes = ((size_t) all_tokens * (size_t) n_used_ + 256) * sizeof(float);
+    const size_t at_entries = (size_t) n_expert_ + (size_t) all_tokens * (size_t) n_used_ / 64 + 512;
+    const size_t at_bytes = at_entries * sizeof(int64_t);
+    const size_t sum_meta_bytes = tok_use_bytes + bounds_bytes;
+    const size_t ring_up_cap = up256((size_t) g_env * gu_max);
+    const size_t ring_dn_cap = up256((size_t) g_env * dn_max);
+    const size_t ring_slot_bytes = ring_up_cap + ring_dn_cap;
+    // Enough groups in flight to keep the upload bus busy through a layer's dense phase (~0.12 MiB a token of
+    // dense work at PCIe speed); two slots at the least.
+    int ring_n = (int) std::ceil((double) all_tokens * 0.19 * 1048576.0 / (double) std::max<size_t>(1, ring_slot_bytes));
+    ring_n = std::max(2, std::min(kSuBatchRingMax, ring_n));
+    if (const char* v = std::getenv("STRATA_SU_BATCH_RING"))
+        if (v && *v) ring_n = std::max(2, std::min(kSuBatchRingMax, std::atoi(v)));
+    su_batch_ring_n_ = ring_n;
+    const size_t ring_bytes = (size_t) ring_n * ring_slot_bytes;
+    const size_t total_extra = allx_bytes + shared_bytes + fo_bytes + ecxq_bytes + bounds_bytes + from_bytes +
+                               tok_use_bytes + tok_w_bytes + 2 * at_bytes + 2 * sum_meta_bytes + ring_bytes;
+    size_t fb = 0, tb = 0;
+    (void) cudaMemGetInfo(&fb, &tb);
+    const size_t margin = 32ull << 20;
+    if (fb < total_extra + margin && arena_.mapped > 0) {
+        try {
+            shrink_cache(total_extra + margin - fb);
+        } catch (...) {
+        }
+        (void) cudaMemGetInfo(&fb, &tb);
+    }
+    if (su_trace_on())
+        std::fprintf(stderr, "SUTRACE_BATCH_VRAM free=%.1f extra=%.1f mapped=%.1f\n", double(fb) / 1048576.0,
+                     double(total_extra) / 1048576.0, double(arena_.mapped) / 1048576.0);
+    if (fb < total_extra + (24ull << 20)) return bfail("vram", (long long) fb, (long long) total_extra, (long long) arena_.mapped);
+    const auto cleanup = [&]() {
+        if (su_batch_ring_block_) {
+            dfree(su_batch_ring_block_);
+            su_batch_ring_block_ = nullptr;
+            for (int s = 0; s < kSuBatchRingMax; ++s) su_batch_ring_[s][0] = su_batch_ring_[s][1] = nullptr;
+        }
+        if (su_batch_ec_ready_ev_) {
+            cudaEventDestroy((cudaEvent_t) su_batch_ec_ready_ev_);
+            su_batch_ec_ready_ev_ = nullptr;
+        }
+        auto f1 = [&](void*& p) {
+            if (p) {
+                dfree(p);
+                p = nullptr;
+            }
+        };
+        f1(su_batch_all_x_);
+        su_batch_all_x_bytes_ = 0;
+        f1(su_batch_all_shared_);
+        su_batch_all_shared_bytes_ = 0;
+        f1(su_batch_fo_all_);
+        su_batch_fo_all_bytes_ = 0;
+        f1(su_batch_ec_xq_);
+        su_batch_ec_xq_bytes_ = 0;
+        su_batch_ec_xq_chunk_stride_ = 0;
+        f1(su_batch_bounds_dev_);
+        f1(su_batch_from_dev_);
+        f1(su_batch_tok_use_dev_);
+        f1(su_batch_tok_w_dev_);
+        f1(su_batch_at_up_dev_);
+        f1(su_batch_at_dn_dev_);
+        f1(su_batch_sum_tok_dev_);
+        f1(su_batch_sum_off_dev_);
+        su_batch_at_cap_ = 0;
+        su_batch_sum_cap_ = 0;
+        (void) cudaGetLastError();
+    };
+    try {
+        su_batch_ring_block_ = dmalloc(ring_bytes, "single-up batch ring");
+        for (int s = 0; s < ring_n; ++s) {
+            uint8_t* base = (uint8_t*) su_batch_ring_block_ + (size_t) s * ring_slot_bytes;
+            su_batch_ring_[s][0] = base;
+            su_batch_ring_[s][1] = base + ring_up_cap;
+        }
+        for (int s = 0; s < ring_n; ++s)
+            if (!su_batch_init_rel_[s])
+                ck(cudaEventCreateWithFlags((cudaEvent_t*) &su_batch_init_rel_[s], cudaEventDisableTiming),
+                   "single-up batch event");
+        cudaEvent_t ece = nullptr;
+        ck(cudaEventCreateWithFlags(&ece, cudaEventDisableTiming), "single-up batch event");
+        su_batch_ec_ready_ev_ = ece;
+        su_batch_all_x_ = dmalloc(allx_bytes, "single-up batch routed inputs");
+        su_batch_all_x_bytes_ = allx_bytes;
+        su_batch_all_shared_ = dmalloc(shared_bytes, "single-up batch shared");
+        su_batch_all_shared_bytes_ = shared_bytes;
+        su_batch_fo_all_ = dmalloc(fo_bytes, "single-up batch expert sums");
+        su_batch_fo_all_bytes_ = fo_bytes;
+        if (ecxq_bytes) {
+            su_batch_ec_xq_ = dmalloc(ecxq_bytes, "single-up batch ecard xq");
+            su_batch_ec_xq_bytes_ = ecxq_bytes;
+            su_batch_ec_xq_chunk_stride_ = xq_chunk_stride;
+        }
+        su_batch_bounds_dev_ = dmalloc(bounds_bytes, "single-up batch bounds");
+        su_batch_from_dev_ = dmalloc(from_bytes, "single-up batch from");
+        su_batch_tok_use_dev_ = dmalloc(tok_use_bytes, "single-up batch token uses");
+        su_batch_tok_w_dev_ = dmalloc(tok_w_bytes, "single-up batch token weights");
+        su_batch_at_up_dev_ = dmalloc(at_bytes, "single-up batch expert offsets up");
+        su_batch_at_dn_dev_ = dmalloc(at_bytes, "single-up batch expert offsets down");
+        su_batch_sum_tok_dev_ = dmalloc(sum_meta_bytes, "single-up batch sum tokens");
+        su_batch_sum_off_dev_ = dmalloc(sum_meta_bytes, "single-up batch sum offsets");
+        su_batch_at_cap_ = at_entries;
+        su_batch_sum_cap_ = sum_meta_bytes;
+        su_batch_meta_caps_[0] = bounds_ent;
+        su_batch_meta_caps_[1] = (size_t) all_tokens * (size_t) n_used_ + 256;
+        su_batch_meta_caps_[2] = (size_t) all_tokens * (size_t) n_used_ + 256;
+        su_batch_meta_caps_[3] = (size_t) all_tokens * (size_t) n_used_ + 256;
+        su_batch_ring_up_cap_ = ring_up_cap;
+        su_batch_ring_down_cap_ = ring_dn_cap;
+        if (!su_copy_stream_) {
+            cudaStream_t cs_ = nullptr;
+            ck(cudaStreamCreateWithFlags(&cs_, cudaStreamNonBlocking), "single-up copy stream");
+            su_copy_stream_ = cs_;
+        }
+        su_b_ids_.resize((size_t) all_tokens * (size_t) kMaxUsed);
+        su_b_w_.resize((size_t) all_tokens * (size_t) kMaxUsed);
+        su_b_tok_use_.resize((size_t) all_tokens * (size_t) n_used_);
+        su_b_tok_w_.resize((size_t) all_tokens * (size_t) n_used_);
+    } catch (const std::exception& e) {
+        if (su_trace_on()) {
+            size_t f2 = 0, t2 = 0;
+            cudaMemGetInfo(&f2, &t2);
+            std::fprintf(stderr, "SUTRACE_BATCH_ALLOC_FAIL: %s (free=%.1f MiB total=%.1f MiB extra=%.1f MiB)\n", e.what(),
+                         double(f2) / 1048576.0, double(t2) / 1048576.0, double(total_extra) / 1048576.0);
+        }
+        cleanup();
+        return false;
+    } catch (...) {
+        if (su_trace_on()) std::fprintf(stderr, "SUTRACE_BATCH_ALLOC_FAIL: unknown\n");
+        cleanup();
+        return false;
+    }
+    su_batch_n_ = all_tokens;
+    su_bl_n_ = 0;
+    // Copy plan: every single-up layer's compact expert groups in layer order; events are unique per group of the
+    // read (the ring's release events pace the copies behind the consumer by ring_n groups).
+    su_batch_plan_.clear();
+    for (int il = lo_; il < hi_; ++il) {
+        const Layer& LL = layers_[(size_t) il];
+        if (!LL.moe || !LL.single_up) continue;
+        std::vector<int> ec_ids;
+        if (su_batch_ec_ok_ && ecard_) ec_ids = ecard_->prompt_ids(il);
+        std::vector<uint8_t> is_ec((size_t) n_expert_, 0);
+        int ec_k = 0;
+        for (int e : ec_ids)
+            if (e >= 0 && e < n_expert_ && !is_ec[(size_t) e]) {
+                is_ec[(size_t) e] = 1;
+                ++ec_k;
+            }
+        const int k_upload = n_expert_ - ec_k;
+        for (int g0 = 0; g0 < k_upload; g0 += su_batch_g_)
+            su_batch_plan_.push_back({il, g0, std::min(k_upload, g0 + su_batch_g_)});
+    }
+    if (su_batch_ready_evs_.size() < su_batch_plan_.size()) {
+        try {
+            const size_t old_n = su_batch_ready_evs_.size();
+            su_batch_ready_evs_.resize(su_batch_plan_.size(), nullptr);
+            su_batch_release_evs_.resize(su_batch_plan_.size(), nullptr);
+            for (size_t q = old_n; q < su_batch_ready_evs_.size(); ++q) {
+                cudaEvent_t ev = nullptr;
+                ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "single-up batch event");
+                su_batch_ready_evs_[q] = ev;
+                ev = nullptr;
+                ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "single-up batch event");
+                su_batch_release_evs_[q] = ev;
+            }
+        } catch (...) {
+            cleanup();
+            return false;
+        }
+    }
+    su_copy_seq_ = 0;
+    su_gpu_seq_ = 0;
+    su_copy_emitted_ = 0;
+    for (int q = 0; q < su_batch_ring_n_; ++q)
+        ck(cudaEventRecord((cudaEvent_t) su_batch_init_rel_[q], cs(st_)), "single-up batch initial release");
+    const int pre = std::min<int>(su_batch_ring_n_, (int) su_batch_plan_.size());
+    for (int q = 0; q < pre; ++q) {
+        su_batch_emit_copy(q);
+        su_copy_emitted_ = q + 1;
+    }
+    if (su_trace_on()) {
+        for (int i = 0; i < 64; ++i)
+            for (int k = 0; k < 5; ++k)
+                if (!su_bl_ev_[i][k]) cudaEventCreate((cudaEvent_t*) &su_bl_ev_[i][k]);
+    }
+    su_batch_read_ = true;
+    if (su_trace_on())
+        std::fprintf(stderr,
+                     "SUTRACE_BATCH tokens=%d rcap=%d ring=%d ec_ct=%d ec_rows=%d up=%.1fMiB dn=%.1fMiB shared=%.1fMiB fo=%.1fMiB "
+                     "ecxq=%.1fMiB meta=%.1fMiB extra=%.1fMiB ws=%.1fMiB\n",
+                     all_tokens, rcap, ring_n, su_ec_chunk_tokens_, su_ec_max_rows_,
+                     double(ring_up_cap) / 1048576.0, double(ring_dn_cap) / 1048576.0,
+                     double(shared_bytes) / 1048576.0, double(fo_bytes) / 1048576.0, double(ecxq_bytes) / 1048576.0,
+                     double(bounds_bytes + from_bytes + tok_use_bytes + tok_w_bytes) / 1048576.0,
+                     double(total_extra) / 1048576.0, double(ws_bytes) / 1048576.0);
+    return true;
+#endif
+}
+
+void Engine::su_batch_release() {
+    if (!su_batch_read_) return;
+    const bool btr = su_trace_on();
+    if (btr && su_bl_n_ > 0) {
+        (void) cudaStreamSynchronize(cs(st_));
+        double sa = 0, sb = 0, sc = 0, sd = 0, smax = 0;
+        for (int i = 0; i < su_bl_n_ && i < 64; ++i) {
+            float x = 0, y = 0, z = 0, w = 0;
+            if (su_bl_ev_[i][1]) cudaEventElapsedTime(&x, (cudaEvent_t) su_bl_ev_[i][0], (cudaEvent_t) su_bl_ev_[i][1]);
+            if (su_bl_ev_[i][2]) cudaEventElapsedTime(&y, (cudaEvent_t) su_bl_ev_[i][1], (cudaEvent_t) su_bl_ev_[i][2]);
+            if (su_bl_ev_[i][4]) cudaEventElapsedTime(&z, (cudaEvent_t) su_bl_ev_[i][2], (cudaEvent_t) su_bl_ev_[i][4]);
+            if (su_bl_ev_[i][3]) cudaEventElapsedTime(&w, (cudaEvent_t) su_bl_ev_[i][4], (cudaEvent_t) su_bl_ev_[i][3]);
+            sa += x;
+            sb += y;
+            sc += z;
+            sd += w;
+            if (x + y + z + w > smax) smax = x + y + z + w;
+        }
+        std::fprintf(stderr, "SUTRACE_BPHASE layers=%d A=%.1f B=%.1f C=%.1f D=%.1f max=%.1f\n", su_bl_n_, sa, sb, sc, sd, smax);
+        double nsu = 0;
+        int nnsu = 0;
+        for (int il = 0; il < 64; ++il) {
+            if (!su_nsu_ev_[il][0] || !su_nsu_ev_[il][1]) continue;
+            float t = 0;
+            if (cudaEventElapsedTime(&t, (cudaEvent_t) su_nsu_ev_[il][0], (cudaEvent_t) su_nsu_ev_[il][1]) ==
+                cudaSuccess) {
+                nsu += t;
+                ++nnsu;
+            }
+        }
+        std::fprintf(stderr, "SUTRACE_BPHASE_NS layers=%d total=%.1f\n", nnsu, nsu);
+    }
+    su_batch_read_ = false;
+    const double rel0 = su_at();
+    if (su_copy_stream_) (void) cudaStreamSynchronize(cs(su_copy_stream_));
+    if (su_batch_ring_block_) {
+        dfree(su_batch_ring_block_);
+        su_batch_ring_block_ = nullptr;
+        for (int s = 0; s < kSuBatchRingMax; ++s) su_batch_ring_[s][0] = su_batch_ring_[s][1] = nullptr;
+    }
+    if (su_batch_ec_ready_ev_) {
+        cudaEventDestroy((cudaEvent_t) su_batch_ec_ready_ev_);
+        su_batch_ec_ready_ev_ = nullptr;
+    }
+    auto f1 = [&](void*& p) {
+        if (p) {
+            dfree(p);
+            p = nullptr;
+        }
+    };
+    f1(su_batch_all_x_);
+    su_batch_all_x_bytes_ = 0;
+    f1(su_batch_all_shared_);
+    su_batch_all_shared_bytes_ = 0;
+    f1(su_batch_fo_all_);
+    su_batch_fo_all_bytes_ = 0;
+    f1(su_batch_ec_xq_);
+    su_batch_ec_xq_bytes_ = 0;
+    su_batch_ec_xq_chunk_stride_ = 0;
+    f1(su_batch_bounds_dev_);
+    f1(su_batch_from_dev_);
+    f1(su_batch_tok_use_dev_);
+    f1(su_batch_tok_w_dev_);
+    f1(su_batch_at_up_dev_);
+    f1(su_batch_at_dn_dev_);
+    f1(su_batch_sum_tok_dev_);
+    f1(su_batch_sum_off_dev_);
+    su_batch_at_cap_ = 0;
+    su_batch_sum_cap_ = 0;
+    if (dev_res_) {
+        dfree(dev_res_);
+        dev_res_ = nullptr;
+        dev_res_bytes_ = 0;
+    }
+    (void) cudaGetLastError();
+    const double rel_free = su_at();
+    if (vmm_ && !freeze_experts_) {
+        try {
+            size_t fb = 0, tb = 0;
+            const int had = cached_;
+            const size_t mapped0 = arena_.mapped;
+            if (cudaMemGetInfo(&fb, &tb) == cudaSuccess && fb > (64ull << 20)) {
+                const size_t want = fb - (64ull << 20);
+                const int added = grow_cache(want, false);
+                if (su_trace_on())
+                    std::fprintf(stderr, "SUTRACE_BATCH_REL free_ms=%.1f grow_ms=%.1f added=%d total_ms=%.1f cached %d->%d mapped %.0f->%.0f MiB\n",
+                                 rel_free - rel0, su_at() - rel_free, added, su_at() - rel0, had, cached_,
+                                 double(mapped0) / 1048576.0, double(arena_.mapped) / 1048576.0);
+            }
+        } catch (...) {
+        }
+    }
+}
+
+// Enqueues the weight copy for one entry of the read's single-up group plan (su_batch_plan_[seq]) on the upload
+// stream.  It waits for the ring slot's previous consumer (or the initial release of a slot not yet used) and records
+// the copy's ready event for the consumer that will run it.
+void Engine::su_batch_emit_copy(int seq) {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
+    (void) seq;
+#else
+    if (seq < 0 || seq >= (int) su_batch_plan_.size()) return;
+    const SuBatchCopy& job = su_batch_plan_[(size_t) seq];
+    const Layer& L = layers_[(size_t) job.il];
+    const int g0 = job.g0, g1 = job.g1;
+    (void) g1;
+    const int glen = job.g1 - job.g0;
+    const int R = std::max(1, su_batch_ring_n_);
+    const int sl = seq % R;
+    cudaStream_t cp = (cudaStream_t) su_copy_stream_;
+    const void* wait_ev = seq < R ? su_batch_init_rel_[seq] : su_batch_release_evs_[(size_t) (seq - R)];
+    ck(cudaStreamWaitEvent(cp, (cudaEvent_t) wait_ev, 0), "single-up batch copy wait");
+    std::vector<int> ec_ids;
+    if (su_batch_ec_ok_ && ecard_) ec_ids = ecard_->prompt_ids(job.il);
+    std::vector<uint8_t> is_ec((size_t) n_expert_, 0);
+    int ec_k = 0;
+    for (int e : ec_ids)
+        if (e >= 0 && e < n_expert_ && !is_ec[(size_t) e]) {
+            is_ec[(size_t) e] = 1;
+            ++ec_k;
+        }
+    const int k_upload = n_expert_ - ec_k;
+    const SuHostMirror* mir = job.il < (int) su_host_.size() ? &su_host_[(size_t) job.il] : nullptr;
+    const bool mir_ok = mir && mir->gate && mir->down && mir->count == k_upload;
+    if (mir_ok) {
+        ck(cudaMemcpyAsync(su_batch_ring_[sl][0], mir->gate + (size_t) g0 * (size_t) L.gu_bytes,
+                           (size_t) glen * (size_t) L.gu_bytes, cudaMemcpyHostToDevice, cp),
+           "single-up batch up copy");
+        ck(cudaMemcpyAsync(su_batch_ring_[sl][1], mir->down + (size_t) g0 * (size_t) L.d_bytes,
+                           (size_t) glen * (size_t) L.d_bytes, cudaMemcpyHostToDevice, cp),
+           "single-up batch down copy");
+    } else if (!mir_ok) {
+        std::vector<int> up_eid;
+        up_eid.reserve((size_t) k_upload);
+        for (int e = 0; e < n_expert_; ++e)
+            if (!is_ec[(size_t) e]) up_eid.push_back(e);
+        for (int ci = g0; ci < g1; ++ci) {
+            const int e = up_eid[(size_t) ci];
+            ck(cudaMemcpyAsync((uint8_t*) su_batch_ring_[sl][0] + (size_t) (ci - g0) * (size_t) L.gu_bytes,
+                               L.exp_gate + (size_t) e * L.gu_bytes, (size_t) L.gu_bytes, cudaMemcpyHostToDevice, cp),
+               "single-up batch up copy");
+            ck(cudaMemcpyAsync((uint8_t*) su_batch_ring_[sl][1] + (size_t) (ci - g0) * (size_t) L.d_bytes,
+                               L.exp_down + (size_t) e * L.d_bytes, (size_t) L.d_bytes, cudaMemcpyHostToDevice, cp),
+               "single-up batch down copy");
+        }
+    }
+    ck(cudaEventRecord((cudaEvent_t) su_batch_ready_evs_[(size_t) seq], cp), "single-up batch ready");
+#endif
+}
+
+void Engine::su_batch_layer(Layer& L, int il, int n_packs, float* r0, float* d_res, size_t part, bool dev_res,
+                            bool host, size_t r_row) {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
+    (void) L, (void) il, (void) n_packs, (void) r0, (void) d_res, (void) part, (void) dev_res, (void) host,
+        (void) r_row;
+    throw std::logic_error("su_batch_layer on a non-CUDA build");
+#else
+    const int N = su_batch_n_;
+    const int used = n_used_;
+    const int e_in = L.exp_in_width(n_embd_), e_out = L.exp_out_width(n_embd_), nff = n_ff_exp_;
+    const int nf = n_expert_;
+    const float clamp = L.relu_clamp;
+    const size_t kstride = (size_t) kMaxUsed;
+    static const bool bltrace = [] {
+        const char* v = std::getenv("STRATA_SU_BATCH_LAYER_TRACE");
+        return v && v[0] == '1';
+    }();
+    const double bt0 = su_at();
+    int bl_i = -1;
+    if (su_trace_on() && su_bl_n_ < 64) {
+        bl_i = su_bl_n_++;
+        cudaEventRecord((cudaEvent_t) su_bl_ev_[bl_i][0], cs(st_));
+    }
+    // Expert split: the second card's experts (needed by the incremental per-chunk ecard launches in Phase A).
+    std::vector<int> ec_ids;
+    if (su_batch_ec_ok_ && ecard_) ec_ids = ecard_->prompt_ids(il);
+    const int ec_k = (int) ec_ids.size();
+    std::vector<int> ecidx((size_t) nf, -1);
+    for (int i = 0; i < ec_k; ++i) {
+        const int e = ec_ids[(size_t) i];
+        if (e >= 0 && e < nf) ecidx[(size_t) e] = i;
+    }
+    const int chunk_tokens = su_ec_chunk_tokens_;
+    const int max_rows_ec = su_ec_max_rows_;
+    const bool ec_enabled = su_batch_ec_ok_ && ec_k > 0;
+    bool ec_any_chunk = false;
+    int ec_nch = 0, ec_cur_t0 = 0, ec_cur_t1 = 0, ec_cur_rows = 0;
+    // Builds one chunk's second-card metadata and launches its work on card 1 as soon as its packs are routed.
+    const auto launch_ec_chunk = [&](int tok0, int m) {
+        if (m <= 0) return;
+        if (ec_nch >= su_ec_max_chunks_)
+            throw std::runtime_error("single-up batch: too many second-card chunks");
+        const int ci = ec_nch++;
+        uint8_t* cbase = (uint8_t*) su_ec_host_ + (size_t) ci * su_ec_chunk_stride_;
+        int32_t* hb = (int32_t*) (cbase + su_ec_fo_bounds_);
+        int32_t* hf = (int32_t*) (cbase + su_ec_fo_from_);
+        int32_t* htu = (int32_t*) (cbase + su_ec_fo_tok_use_);
+        float* htw = (float*) (cbase + su_ec_fo_tok_w_);
+        int64_t* hat = (int64_t*) (cbase + su_ec_fo_at_);
+        float* hpart = (float*) ((uint8_t*) su_ec_host_ + su_ec_off_partial_) + (size_t) tok0 * (size_t) e_out;
+        std::vector<int> ec_cnt((size_t) ec_k, 0);
+        for (int t = 0; t < m; ++t) {
+            const int* idp = su_b_ids_.data() + (size_t) (tok0 + t) * kstride;
+            for (int k = 0; k < used; ++k) {
+                const int e = idp[k];
+                if ((unsigned) e < (unsigned) nf && ecidx[(size_t) e] >= 0) ++ec_cnt[(size_t) ecidx[(size_t) e]];
+            }
+        }
+        int Re = 0;
+        for (int ei = 0; ei < ec_k; ++ei) Re += ec_cnt[(size_t) ei];
+        if (Re == 0) {
+            std::memset(hpart, 0, (size_t) m * (size_t) e_out * sizeof(float));
+            return;
+        }
+        std::vector<int> ec_off((size_t) ec_k + 1, 0);
+        for (int ei = 0; ei < ec_k; ++ei) ec_off[(size_t) ei + 1] = ec_off[(size_t) ei] + ec_cnt[(size_t) ei];
+        std::vector<int32_t> rt((size_t) Re), rk((size_t) Re);
+        {
+            std::vector<int> cur((size_t) ec_k);
+            for (int ei = 0; ei < ec_k; ++ei) cur[(size_t) ei] = ec_off[(size_t) ei];
+            for (int t = 0; t < m; ++t) {
+                const int* idp = su_b_ids_.data() + (size_t) (tok0 + t) * kstride;
+                for (int k = 0; k < used; ++k) {
+                    const int e = idp[k];
+                    const int ei = (unsigned) e < (unsigned) nf ? ecidx[(size_t) e] : -1;
+                    if (ei < 0) continue;
+                    const int pos = cur[(size_t) ei]++;
+                    rt[(size_t) pos] = t;
+                    rk[(size_t) pos] = k;
+                }
+            }
+        }
+        for (int t = 0; t < m; ++t)
+            for (int k = 0; k < used; ++k) {
+                htu[(size_t) t * (size_t) used + k] = Re;
+                htw[(size_t) t * (size_t) used + k] = 0.f;
+            }
+        struct EChunk { int ei, off, m, bucket; int64_t at; };
+        std::vector<EChunk> ech;
+        for (int ei = 0; ei < ec_k; ++ei) {
+            const int c = ec_cnt[(size_t) ei];
+            if (c <= 0) continue;
+            const int64_t at = ecard_->prompt_at_host(il, ei);
+            if (c <= 64) {
+                const int b = c <= 16 ? 16 : c <= 32 ? 32 : 64;
+                ech.push_back({ei, 0, c, b, at});
+            } else {
+                for (int off = 0; off < c; off += 128) {
+                    const int mm = std::min(128, c - off);
+                    const int b = mm <= 16 ? 16 : mm <= 32 ? 32 : mm <= 64 ? 64 : 128;
+                    ech.push_back({ei, off, mm, b, at});
+                }
+            }
+        }
+        std::vector<int> ce0, cnm, cmax;
+        int pref = 0, idx_chunk = 0;
+        hb[0] = 0;
+        for (int bkey : {16, 32, 64, 128}) {
+            const int e0 = idx_chunk;
+            bool first_b = true;
+            for (const EChunk& ec : ech) {
+                if (ec.bucket != bkey) continue;
+                if (first_b) {
+                    ce0.push_back(e0);
+                    cnm.push_back(0);
+                    cmax.push_back(bkey);
+                    first_b = false;
+                }
+                ++cnm.back();
+                hat[idx_chunk] = ec.at;
+                ++idx_chunk;
+                for (int r = 0; r < ec.m; ++r) {
+                    const int src = ec_off[(size_t) ec.ei] + ec.off + r;
+                    const int t = rt[(size_t) src];
+                    const int k = rk[(size_t) src];
+                    hf[(size_t) pref] = t;
+                    htu[(size_t) t * (size_t) used + (size_t) k] = pref;
+                    htw[(size_t) t * (size_t) used + (size_t) k] =
+                        su_b_w_[(size_t) (tok0 + t) * kstride + (size_t) k];
+                    ++pref;
+                    hb[idx_chunk] = pref;
+                }
+            }
+        }
+        if (pref != Re || idx_chunk + 1 > (int) (n_expert_ + max_rows_ec / 128 + 64))
+            throw std::logic_error("single-up batch ecard chunk metadata mismatch");
+        void* ecxq = su_batch_ec_xq_;
+        kernels::gemm_iq_i8_quantize((const float*) su_batch_all_x_ + (size_t) tok0 * (size_t) e_in, nullptr, e_in, m,
+                                     e_in, ecxq, st_);
+        ck(cudaMemcpyAsync(cbase + su_ec_fo_xq_, ecxq, (size_t) m * (size_t) e_in * 5 / 4, cudaMemcpyDeviceToHost,
+                           cs(st_)),
+           "single-up batch ecard xq");
+        ck(cudaEventRecord((cudaEvent_t) su_batch_ec_ready_ev_, cs(st_)), "single-up batch ecard ready");
+        if (!ecard_->prompt_start(
+                L, il, m, ec_k, Re, cmax.empty() ? 1 : cmax[0], cbase + su_ec_fo_xq_,
+                (size_t) m * (size_t) e_in * 5 / 4, (const int32_t*) (cbase + su_ec_fo_bounds_),
+                (const int32_t*) (cbase + su_ec_fo_from_), (const int32_t*) (cbase + su_ec_fo_tok_use_),
+                (const float*) (cbase + su_ec_fo_tok_w_), used, su_batch_ec_ready_ev_, hpart,
+                (int) ce0.size() ? (const int64_t*) (cbase + su_ec_fo_at_) : nullptr, (int) ce0.size(), ce0.data(),
+                cnm.data(), cmax.data()))
+            throw std::runtime_error("single-up batch ecard prompt did not launch");
+        ec_any_chunk = true;
+    };
+    // Phase A: heads + shared experts per pack, keeping each pack's routed input and shared output.
+    double pa_head = 0, pa_shared = 0, pa_cp = 0, pa_sync = 0, pa_route = 0;
+    for (int p = 0; p < n_packs; ++p) {
+        const double u0 = su_at();
+        const Pack& pk = packs_[(size_t) p];
+        const Call& call = calls_[(size_t) pk.first];
+        if (call.seq != bound_) hold(call.seq);
+        float* rows = dev_res ? d_res + (size_t) pk.at * r_row
+                              : r0 + (size_t) (host ? (p & 1) : p) * part;
+        r_ = rows + (size_t) (call.at - pk.at) * r_row;
+        pos_ = call.pos;
+        tok_ = call.tok;
+        static cudaEvent_t dbge0 = nullptr, dbge1 = nullptr;
+        const bool dbg_bl = bltrace && il == 4 && p == 0;
+        if (dbg_bl) {
+            if (!dbge0) {
+                cudaEventCreate(&dbge0);
+                cudaEventCreate(&dbge1);
+            }
+            cudaEventRecord(dbge0, cs(st_));
+        }
+        layer_head(L, il, call.m);
+        if (dbg_bl) {
+            cudaEventRecord(dbge1, cs(st_));
+            cudaEventSynchronize(dbge1);
+            float ms = 0;
+            cudaEventElapsedTime(&ms, dbge0, dbge1);
+            cudaEventRecord(dbge0, cs(st_));
+            std::fprintf(stderr, "SUTRACE_BL_HEAD il=%d p=%d gpu_ms=%.2f\n", il, p, ms);
+        }
+        const double u1 = su_at();
+        ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
+        moe_shared(L, il, call.m);
+        if (dbg_bl) {
+            cudaEventRecord(dbge1, cs(st_));
+            cudaEventSynchronize(dbge1);
+            float ms = 0;
+            cudaEventElapsedTime(&ms, dbge0, dbge1);
+            std::fprintf(stderr, "SUTRACE_BL_SHARED il=%d p=%d gpu_ms=%.2f\n", il, p, ms);
+        }
+        const double u2 = su_at();
+        ck(cudaMemcpyAsync((float*) ((uint8_t*) su_batch_all_x_ + (size_t) call.at * (size_t) e_in * sizeof(float)),
+                           xn_, (size_t) call.m * (size_t) e_in * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)),
+           "single-up batch xn");
+        ck(cudaMemcpyAsync((float*) ((uint8_t*) su_batch_all_shared_ + (size_t) call.at * (size_t) n_embd_ * sizeof(float)),
+                           arch_shared_out_, (size_t) call.m * (size_t) n_embd_ * sizeof(float),
+                           cudaMemcpyDeviceToDevice, cs(st_)),
+           "single-up batch shared");
+        const double u3 = su_at();
+        ck(cudaEventSynchronize((cudaEvent_t) ev_router_), "router");
+        const double u4 = su_at();
+        route_host_batch(L, il, 0, call.m, true, su_b_ids_.data() + (size_t) call.at * kstride,
+                         su_b_w_.data() + (size_t) call.at * kstride, kMaxUsed);
+        if (ec_enabled) {
+            int pack_rows = 0;
+            for (int t = 0; t < call.m; ++t) {
+                const int* idp = su_b_ids_.data() + (size_t) (call.at + t) * kstride;
+                for (int k = 0; k < used; ++k) {
+                    const int e = idp[k];
+                    if ((unsigned) e < (unsigned) nf && ecidx[(size_t) e] >= 0) ++pack_rows;
+                }
+            }
+            if (ec_cur_t1 > ec_cur_t0 &&
+                (ec_cur_t1 - ec_cur_t0 + call.m > chunk_tokens || ec_cur_rows + pack_rows > max_rows_ec)) {
+                launch_ec_chunk(ec_cur_t0, ec_cur_t1 - ec_cur_t0);
+                ec_cur_t0 = call.at;
+                ec_cur_rows = 0;
+            } else if (ec_cur_t1 == ec_cur_t0) {
+                ec_cur_t0 = call.at;
+            }
+            ec_cur_t1 = call.at + call.m;
+            ec_cur_rows += pack_rows;
+        }
+        const double u5 = su_at();
+        pa_head += u1 - u0;
+        pa_shared += u2 - u1;
+        pa_cp += u3 - u2;
+        pa_sync += u4 - u3;
+        pa_route += u5 - u4;
+    }
+    if (ec_enabled && ec_cur_t1 > ec_cur_t0) launch_ec_chunk(ec_cur_t0, ec_cur_t1 - ec_cur_t0);
+    if (ec_any_chunk) ecard_->record_batch_done(su_ec_done_ev_[il]);
+    if (bltrace) ck(cudaStreamSynchronize(cs(st_)), "single-up batch trace A");
+    if (bl_i >= 0) cudaEventRecord((cudaEvent_t) su_bl_ev_[bl_i][1], cs(st_));
+    const double bt1 = su_at();
+    // Expert split: the uploaded mirror's compact order.
+    std::vector<int> uidx((size_t) nf, -1), up_eid;
+    int k_upload = 0;
+    for (int e = 0; e < nf; ++e) {
+        if (ecidx[(size_t) e] < 0) {
+            uidx[(size_t) e] = k_upload++;
+            up_eid.push_back(e);
+        }
+    }
+    const SuHostMirror* mir = il < (int) su_host_.size() ? &su_host_[(size_t) il] : nullptr;
+    const bool mir_ok = mir && mir->gate && mir->down && mir->count == k_upload;
+    // Phase B metadata: counts, compact bounds, from, token uses/weights.
+    std::vector<int> cnt_u((size_t) k_upload, 0);
+    for (int t = 0; t < N; ++t) {
+        const int* idp = su_b_ids_.data() + (size_t) t * kstride;
+        for (int k = 0; k < used; ++k) {
+            const int e = idp[k];
+            if ((unsigned) e >= (unsigned) nf) continue;
+            const int ci = uidx[(size_t) e];
+            if (ci >= 0) ++cnt_u[(size_t) ci];
+        }
+    }
+    // Per-expert route lists (token order): each expert's rows become one or more <=128-row chunks, so every
+    // int8 GEMM launch uses the tile (16/32/64/128 rows) of its chunk and never allocates empty blocks for the
+    // hottest expert's chunk count across a whole group.
+    std::vector<int32_t> ex_off((size_t) k_upload + 1, 0);
+    for (int ci = 0; ci < k_upload; ++ci) ex_off[(size_t) ci + 1] = ex_off[(size_t) ci] + cnt_u[(size_t) ci];
+    const int R_u = ex_off[(size_t) k_upload];
+    std::vector<int32_t> route_t((size_t) R_u), route_k((size_t) R_u);
+    {
+        std::vector<int32_t> cur((size_t) k_upload);
+        for (int ci = 0; ci < k_upload; ++ci) cur[(size_t) ci] = ex_off[(size_t) ci];
+        for (int t = 0; t < N; ++t) {
+            const int* idp = su_b_ids_.data() + (size_t) t * kstride;
+            for (int k = 0; k < used; ++k) {
+                const int e = idp[k];
+                if ((unsigned) e >= (unsigned) nf) continue;
+                const int ci = uidx[(size_t) e];
+                if (ci < 0) continue;
+                const int pos = cur[(size_t) ci]++;
+                route_t[(size_t) pos] = t;
+                route_k[(size_t) pos] = k;
+            }
+        }
+    }
+    su_b_from_.resize((size_t) R_u);
+    // Subcalls: chunks of one ring group, bucketed by chunk size (the int8 template tile).  The token sum runs per
+    // subcall over a compact CSR of the tokens that route into it (not over all N x used routes).
+    struct SubCall {
+        int at_off, nm, rowbase, nrows, max_rows, b_off, tok_base, off_base, ntok;
+    };
+    struct Group {
+        int g0, g1, sub0, sub1;
+    };
+    std::vector<SubCall> subs;
+    std::vector<Group> groups;
+    std::vector<int64_t> at_up_host, at_dn_host;
+    std::vector<int32_t> sum_tok_host, sum_off_host;
+    int sum_ent = 0;
+    su_b_bounds_compact_.clear();
+    struct Chunk {
+        int ci, off, m, bucket;
+    };
+    int meta_row = 0;
+    for (int g0 = 0; g0 < k_upload; g0 += su_batch_g_) {
+        const int g1 = std::min(k_upload, g0 + su_batch_g_);
+        const int sub0 = (int) subs.size();
+        std::vector<Chunk> chunks;
+        for (int ci = g0; ci < g1; ++ci) {
+            const int c = cnt_u[(size_t) ci];
+            if (c <= 0) continue;
+            if (c <= 64) {
+                const int b = c <= 16 ? 16 : c <= 32 ? 32 : 64;
+                chunks.push_back({ci, 0, c, b});
+            } else {
+                for (int off = 0; off < c; off += 128) {
+                    const int m = std::min(128, c - off);
+                    const int b = m <= 16 ? 16 : m <= 32 ? 32 : m <= 64 ? 64 : 128;
+                    chunks.push_back({ci, off, m, b});
+                }
+            }
+        }
+        for (int bkey : {16, 32, 64, 128}) {
+            std::vector<const Chunk*> list;
+            for (const Chunk& ch : chunks)
+                if (ch.bucket == bkey) list.push_back(&ch);
+            for (size_t i0 = 0; i0 < list.size();) {
+                size_t i1 = i0;
+                int total = 0;
+                while (i1 < list.size() && (total == 0 || total + list[i1]->m <= su_batch_rcap_)) {
+                    total += list[i1]->m;
+                    ++i1;
+                }
+                const int sc_rowbase = meta_row;
+                const int at_off_start = (int) at_up_host.size();
+                const int b_off_start = (int) su_b_bounds_compact_.size();
+                struct SEnt {
+                    int t, k, u;
+                    float w;
+                };
+                std::vector<SEnt> ents;
+                ents.reserve((size_t) total);
+                su_b_bounds_compact_.push_back(0);
+                int pref = 0;
+                for (size_t q = i0; q < i1; ++q) {
+                    const Chunk& ch = *list[q];
+                    pref += ch.m;
+                    su_b_bounds_compact_.push_back(pref);
+                    at_up_host.push_back((int64_t) (ch.ci - g0) * (int64_t) L.gu_bytes);
+                    at_dn_host.push_back((int64_t) (ch.ci - g0) * (int64_t) L.d_bytes);
+                    for (int r = 0; r < ch.m; ++r) {
+                        const size_t src = (size_t) ex_off[(size_t) ch.ci] + (size_t) ch.off + (size_t) r;
+                        const int t = route_t[src];
+                        const int k = route_k[src];
+                        const int pos = meta_row;
+                        const int u = pos - sc_rowbase;
+                        su_b_from_[(size_t) pos] = t;
+                        ents.push_back({t, k, u, su_b_w_[(size_t) t * kstride + (size_t) k]});
+                        ++meta_row;
+                    }
+                }
+                std::sort(ents.begin(), ents.end(), [](const SEnt& a, const SEnt& b) {
+                    return a.t != b.t ? a.t < b.t : a.k < b.k;
+                });
+                const int tok_base = (int) sum_tok_host.size();
+                const int off_base = (int) sum_off_host.size();
+                int ntok = 0;
+                for (size_t q0 = 0; q0 < ents.size();) {
+                    size_t q1 = q0 + 1;
+                    while (q1 < ents.size() && ents[q1].t == ents[q0].t) ++q1;
+                    sum_tok_host.push_back(ents[q0].t);
+                    sum_off_host.push_back(sum_ent);
+                    for (size_t q = q0; q < q1; ++q) {
+                        if (sum_ent >= (int) su_b_tok_use_.size())
+                            throw std::runtime_error("single-up batch sum entries exceed their buffers");
+                        su_b_tok_use_[(size_t) sum_ent] = ents[q].u;
+                        su_b_tok_w_[(size_t) sum_ent] = ents[q].w;
+                        ++sum_ent;
+                    }
+                    ++ntok;
+                    q0 = q1;
+                }
+                sum_off_host.push_back(sum_ent);
+                SubCall sc{at_off_start, (int) (i1 - i0), sc_rowbase, total, bkey, b_off_start, tok_base, off_base,
+                           ntok};
+                subs.push_back(sc);
+                i0 = i1;
+            }
+        }
+        groups.push_back({g0, g1, sub0, (int) subs.size()});
+    }
+    if (meta_row != R_u) throw std::logic_error("single-up batch metadata row count mismatch");
+    if ((int) at_up_host.size() > (int) su_batch_at_cap_)
+        throw std::runtime_error("single-up batch expert offsets exceed their buffers");
+    if ((size_t) sum_tok_host.size() * sizeof(int32_t) > su_batch_sum_cap_ ||
+        (size_t) sum_off_host.size() * sizeof(int32_t) > su_batch_sum_cap_)
+        throw std::runtime_error("single-up batch sum metadata exceeds its buffers");
+    if ((int) su_b_bounds_compact_.size() > (int) su_batch_meta_caps_[0] || R_u > (int) su_batch_meta_caps_[1])
+        throw std::runtime_error("single-up batch metadata exceeds its buffers");
+    // Streamed expert groups on the first card, second card's chunks launched first.
+    ck(cudaMemsetAsync(su_batch_fo_all_, 0, (size_t) N * (size_t) e_out * sizeof(float), cs(st_)), "single-up batch zero");
+    kernels::gemm_iq_i8_quantize((const float*) su_batch_all_x_, nullptr, e_in, N, e_in, su_batch_ws_xqall_, st_);
+    ck(cudaMemcpyAsync(su_batch_bounds_dev_, su_b_bounds_compact_.data(),
+                       su_b_bounds_compact_.size() * sizeof(int32_t), cudaMemcpyHostToDevice, cs(st_)),
+       "single-up batch bounds");
+    if (R_u > 0)
+        ck(cudaMemcpyAsync(su_batch_from_dev_, su_b_from_.data(), (size_t) R_u * sizeof(int32_t),
+                           cudaMemcpyHostToDevice, cs(st_)),
+           "single-up batch from");
+    if (sum_ent > 0) {
+        ck(cudaMemcpyAsync(su_batch_tok_use_dev_, su_b_tok_use_.data(), (size_t) sum_ent * sizeof(int32_t),
+                           cudaMemcpyHostToDevice, cs(st_)),
+           "single-up batch sum rows");
+        ck(cudaMemcpyAsync(su_batch_tok_w_dev_, su_b_tok_w_.data(), (size_t) sum_ent * sizeof(float),
+                           cudaMemcpyHostToDevice, cs(st_)),
+           "single-up batch sum weights");
+    }
+    if (!sum_tok_host.empty()) {
+        ck(cudaMemcpyAsync(su_batch_sum_tok_dev_, sum_tok_host.data(), sum_tok_host.size() * sizeof(int32_t),
+                           cudaMemcpyHostToDevice, cs(st_)),
+           "single-up batch sum tokens");
+        ck(cudaMemcpyAsync(su_batch_sum_off_dev_, sum_off_host.data(), sum_off_host.size() * sizeof(int32_t),
+                           cudaMemcpyHostToDevice, cs(st_)),
+           "single-up batch sum offsets");
+    }
+    if (!at_up_host.empty()) {
+        ck(cudaMemcpyAsync(su_batch_at_up_dev_, at_up_host.data(), at_up_host.size() * sizeof(int64_t),
+                           cudaMemcpyHostToDevice, cs(st_)),
+           "single-up batch expert offsets up");
+        ck(cudaMemcpyAsync(su_batch_at_dn_dev_, at_dn_host.data(), at_dn_host.size() * sizeof(int64_t),
+                           cudaMemcpyHostToDevice, cs(st_)),
+           "single-up batch expert offsets down");
+    }
+    const double bt2 = su_at();
+    const int ngroups = (int) groups.size();
+    {
+        const int R = std::max(1, su_batch_ring_n_);
+        for (int gj = 0; gj < ngroups; ++gj) {
+            const Group& gr = groups[(size_t) gj];
+            const int seq = su_gpu_seq_++;
+            const int s = seq % R;
+            ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) su_batch_ready_evs_[(size_t) seq], 0),
+               "single-up batch ready");
+            for (int si = gr.sub0; si < gr.sub1; ++si) {
+                const SubCall& sc = subs[(size_t) si];
+                const int nm = sc.nm;
+                const int nrows = sc.nrows;
+                const void* Wup = su_batch_ring_[s][0];
+                const void* Wdn = su_batch_ring_[s][1];
+                const int64_t* aup = (const int64_t*) su_batch_at_up_dev_ + sc.at_off;
+                const int64_t* adn = (const int64_t*) su_batch_at_dn_dev_ + sc.at_off;
+                const int32_t* bdev = (const int32_t*) su_batch_bounds_dev_ + sc.b_off;
+                const int32_t* fdev = (const int32_t*) su_batch_from_dev_ + sc.rowbase;
+                if (!kernels::gemm_iq_i8_grouped((int) L.gu_type, Wup, L.gu_bytes, nff, e_in, su_batch_ws_xqall_, N,
+                                                 bdev, nm, sc.max_rows, nullptr, (float*) su_batch_ws_upout_, nff, st_,
+                                                 fdev, aup))
+                    throw std::runtime_error("single-up batch up GEMM did not launch");
+                nemochonk_quantize_relu2_clamp((const float*) su_batch_ws_upout_, nff, nrows, nff,
+                                               su_batch_ws_xqdn_, clamp, st_);
+                if (!kernels::gemm_iq_i8_grouped((int) L.d_type, Wdn, L.d_bytes, e_out, nff, su_batch_ws_xqdn_, nrows,
+                                                 bdev, nm, sc.max_rows, nullptr, (float*) su_batch_ws_down_, e_out,
+                                                 st_, nullptr, adn))
+                    throw std::runtime_error("single-up batch down GEMM did not launch");
+                if (sc.ntok > 0)
+                    nemochonk_moe_sum_add_csr(
+                        (const float*) su_batch_ws_down_,
+                        (const int32_t*) su_batch_sum_tok_dev_ + sc.tok_base,
+                        (const int32_t*) su_batch_sum_off_dev_ + sc.off_base,
+                        (const int32_t*) su_batch_tok_use_dev_, (const float*) su_batch_tok_w_dev_,
+                        (float*) su_batch_fo_all_, sc.ntok, e_out, st_);
+            }
+            ck(cudaEventRecord((cudaEvent_t) su_batch_release_evs_[(size_t) seq], cs(st_)),
+               "single-up batch release");
+            const int emit = seq + R;
+            if (emit == su_copy_emitted_ && emit < (int) su_batch_plan_.size()) {
+                su_batch_emit_copy(emit);
+                su_copy_emitted_ = emit + 1;
+            }
+        }
+    }
+    if (bl_i >= 0) cudaEventRecord((cudaEvent_t) su_bl_ev_[bl_i][2], cs(st_));
+    if (ec_enabled && ec_any_chunk) {
+        if (bltrace) ck(cudaStreamSynchronize(cs(st_)), "single-up batch trace B");
+        const double bt3 = su_at();
+        ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) su_ec_done_ev_[il], 0), "single-up batch ecard done");
+        const float* hp = (const float*) ((uint8_t*) su_ec_hdev_ + su_ec_off_partial_);
+        nemochonk_moe_add_mapped((float*) su_batch_fo_all_, hp, (int64_t) N * (int64_t) e_out, st_);
+        if (bltrace)
+            std::fprintf(stderr, "SUTRACE_BL il=%d N=%d packs=%d mir=%d ec_en=%d ec_k=%d nch=%d groups=%d subs=%d A=%.2f (head=%.1f shared=%.1f cp=%.1f sync=%.1f route=%.1f) meta=%.2f B=%.2f ecard=%.2f\n",
+                         il, N, n_packs, (int) mir_ok, (int) ec_enabled, ec_k, ec_nch, ngroups, (int) subs.size(),
+                         bt1 - bt0, pa_head, pa_shared, pa_cp, pa_sync, pa_route, bt2 - bt1, bt3 - bt2,
+                         su_at() - bt3);
+    } else if (bltrace) {
+        ck(cudaStreamSynchronize(cs(st_)), "single-up batch trace B");
+        std::fprintf(stderr, "SUTRACE_BL il=%d N=%d packs=%d mir=%d ec_en=%d groups=%d subs=%d A=%.2f meta=%.2f B=%.2f\n",
+                     il, N, n_packs, (int) mir_ok, (int) ec_enabled, ngroups, (int) subs.size(), bt1 - bt0,
+                     bt2 - bt1, su_at() - bt2);
+    }
+    if (bl_i >= 0) cudaEventRecord((cudaEvent_t) su_bl_ev_[bl_i][4], cs(st_));
+    // Phase C: each pack's tail, with its expert sums and shared output restored.
+    for (int p = 0; p < n_packs; ++p) {
+        const Pack& pk = packs_[(size_t) p];
+        const Call& call = calls_[(size_t) pk.first];
+        if (call.seq != bound_) hold(call.seq);
+        float* rows = dev_res ? d_res + (size_t) pk.at * r_row
+                              : r0 + (size_t) (host ? (p & 1) : p) * part;
+        r_ = rows + (size_t) (call.at - pk.at) * r_row;
+        pos_ = call.pos;
+        tok_ = call.tok;
+        ck(cudaMemcpyAsync(fo_, (const float*) su_batch_fo_all_ + (size_t) call.at * (size_t) e_out,
+                           (size_t) call.m * (size_t) e_out * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)),
+           "single-up batch fo");
+        ck(cudaMemcpyAsync(arch_shared_out_, (const float*) su_batch_all_shared_ + (size_t) call.at * (size_t) n_embd_,
+                           (size_t) call.m * (size_t) n_embd_ * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)),
+           "single-up batch shared out");
+        layer_tail(L, il, call.m);
+    }
+    if (bl_i >= 0) cudaEventRecord((cudaEvent_t) su_bl_ev_[bl_i][3], cs(st_));
+    if (bltrace) {
+        ck(cudaStreamSynchronize(cs(st_)), "single-up batch trace C");
+        std::fprintf(stderr, "SUTRACE_BL_END il=%d C=%.2f total=%.2f\n", il, su_at() - bt2, su_at() - bt0);
+    }
+#endif
+}
+
 void Engine::release_su_for_decode() {
     if (!su_buffers_ready_) return;
     const double rel_t0 = su_at();
@@ -14047,11 +15096,13 @@ void Engine::release_su_for_decode() {
         if (sl.loader.joinable()) sl.loader.join();
     ck(cudaStreamSynchronize(cs(st_)), "single-up before decode cache");
     if (su_copy_stream_) ck(cudaStreamSynchronize(cs(su_copy_stream_)), "single-up before decode cache");
+    const double rel_join = su_at();
     if (dev_res_) {
         dfree(dev_res_);
         dev_res_ = nullptr;
         dev_res_bytes_ = 0;
     }
+    const double rel_devres = su_at();
     if (su_wait_trace_on()) {
         double sum = 0, mx = 0;
         int n = 0;
@@ -14074,6 +15125,7 @@ void Engine::release_su_for_decode() {
             }
         }
     }
+    const double rel_waitprint = su_at();
     for (SuSlot& sl : su_slots_) {
         if (sl.up) dfree(sl.up);
         if (sl.down) dfree(sl.down);
@@ -14083,6 +15135,7 @@ void Engine::release_su_for_decode() {
         sl.ready = sl.waiting_upload = sl.loading = sl.ok = false;
         sl.done = true;
     }
+    const double rel_slots = su_at();
     if (su_ws_borrowed_) {
         su_xq_up_ = su_up_out_ = su_xq_down_ = nullptr;
         su_ws_borrowed_ = false;
@@ -14104,16 +15157,22 @@ void Engine::release_su_for_decode() {
     su_chunk_tokens_ = su_chunk_uses_ = 0;
     su_full_slots_ = false;
     su_buffers_ready_ = false;
+    const double rel_ws = su_at();
+    int added = 0;
     if (vmm_ && !freeze_experts_) {
         size_t fb = 0, tb = 0;
         if (cudaMemGetInfo(&fb, &tb) == cudaSuccess && fb > (64ull << 20)) {
             const size_t want = fb - (64ull << 20);
-            const int added = grow_cache(want, false);
+            added = grow_cache(want, false);
             if (su_trace_on())
                 std::fprintf(stderr, "SUTRACE_DECODE released su slots; cache +%d experts (arena %.1f GiB free %.1f MiB) at=%.1f dt=%.1f\n",
                              added, double(arena_.mapped) / 1073741824.0, double(fb) / 1048576.0, su_at(), su_at() - rel_t0);
         }
     }
+    if (su_trace_on())
+        std::fprintf(stderr, "SUTRACE_REL join_sync=%.1f devres=%.1f waitprint=%.1f slots=%.1f ws_meta=%.1f grow=%.1f total=%.1f added=%d\n",
+                     rel_join - rel_t0, rel_devres - rel_join, rel_waitprint - rel_devres, rel_slots - rel_waitprint,
+                     rel_ws - rel_slots, su_at() - rel_ws, su_at() - rel_t0, added);
 }
 
 // Single-up latent experts on the card for a prompt: route the tokens on the host as the CPU path does, group
@@ -25358,7 +26417,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         if (!dev_res_ || dev_res_bytes_ < res_bytes) {
             if (fb < res_bytes + (16ull << 20) && arena_.mapped > 0) {
                 try {
-                    shrink_cache(std::max<size_t>(1, arena_.mapped));
+                    shrink_cache(res_bytes + (16ull << 20) - fb);
                 } catch (...) {
                 }
                 (void) cudaMemGetInfo(&fb, &tb);
@@ -25387,7 +26446,31 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         }
         if (su_trace_on()) std::fprintf(stderr, "SUTRACE_DEVRES enabled=%d\n", (int) dev_res);
     }
-    if (host && single_up_arch && !next_ && !split_ && n_co == 0 && all >= kSuGpuMinTokens) {
+    su_batch_read_ = false;
+    if (single_up_arch && all >= 32 && su_trace_on())
+        std::fprintf(stderr, "SUTRACE_BATCH_DECIDE all=%d host=%d dev_res=%d marks=%d co=%d shared=%p next=%d split=%d draft=%d pass=%d dump=%d bp=%d rec=%d pool=%d frz=%d pl=%d wl=%d grp=%d\n",
+                     all, (int) host, (int) dev_res, n_marks, n_co, (void*) arch_shared_out_, (int) (next_ != nullptr),
+                     (int) split_, (int) draft_, (int) (pass_ != nullptr), (int) opt_.dump, (int) block_pass_,
+                     (int) recording_, (int) (pool_ != nullptr), (int) freeze_experts_, (int) prompt_lent_,
+                     (int) work_lent_, (int) groups);
+    if (single_up_arch && arch_shared_out_ && !next_ && !split_ && !draft_ && !pass_ && n_co == 0 && n_marks == 0 &&
+        !opt_.dump && !block_pass_ && !recording_ && !pool_ && !freeze_experts_ && !prompt_lent_ && !work_lent_ &&
+        all >= kSuGpuMinTokens && !groups && !std::getenv("STRATA_SU_NO_BATCH") &&
+        (!host || dev_res)) {
+        su_batch_read_ = su_batch_prepare_read(all);
+    }
+    struct SuBatchCleanup {
+        Engine* e;
+        ~SuBatchCleanup() {
+            if (e->su_batch_read_) {
+                try {
+                    e->su_batch_release();
+                } catch (...) {
+                }
+            }
+        }
+    } su_batch_cleanup{this};
+    if (!su_batch_read_ && host && single_up_arch && !next_ && !split_ && n_co == 0 && all >= kSuGpuMinTokens) {
         (void) su_ensure_buffers();
     }
 #endif
@@ -25526,7 +26609,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         for (int k = 0; k < turns; ++k) {
             const int il = lo_ + k;
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
-            if (all >= kSuGpuMinTokens && il < n_layer_) su_prefetch_scan(il);
+            if (!su_batch_read_ && all >= kSuGpuMinTokens && il < n_layer_) su_prefetch_scan(il);
 #endif
             // Between two turns the caller may give the read up.  The layers so far have the read's tokens in
             // their state and the others have not: the sequence cannot go on from here, nor from where it was.
@@ -25778,6 +26861,15 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                 continue;
             }
 #endif
+            if (su_batch_read_ && il < n_layer_ && layers_[(size_t) il].moe && layers_[(size_t) il].single_up) {
+                su_batch_layer(layers_[(size_t) il], il, n_packs, r0, d_res, part, dev_res, host, r_row);
+            } else {
+            const bool nsu_tr = su_batch_read_ && su_trace_on() && il < 64;
+            if (nsu_tr) {
+                if (!su_nsu_ev_[il][0]) cudaEventCreate((cudaEvent_t*) &su_nsu_ev_[il][0]);
+                if (!su_nsu_ev_[il][1]) cudaEventCreate((cudaEvent_t*) &su_nsu_ev_[il][1]);
+                cudaEventRecord((cudaEvent_t) su_nsu_ev_[il][0], cs(st_));
+            }
             for (int p = 0; p < n_packs; ++p) {
                 const Pack& pk = packs_[(size_t) p];
                 if (host && !uma_res && !dev_res)
@@ -25854,8 +26946,10 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                        "read");
                 if (!last || p + 2 < n_packs) fetch(p + 2 < n_packs ? p + 2 : p % 2);
             }
+            if (nsu_tr) cudaEventRecord((cudaEvent_t) su_nsu_ev_[il][1], cs(st_));
+            }
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
-            if (all >= kSuGpuMinTokens && il < n_layer_) su_layer_done(il);
+            if (!su_batch_read_ && all >= kSuGpuMinTokens && il < n_layer_) su_layer_done(il);
 #endif
 #if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
             if (win_layer_ahead && il < n_layer_ && layers_[(size_t) il].moe) {

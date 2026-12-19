@@ -1533,7 +1533,7 @@ protected:
     /// values in half the bytes; any other as kAnyMat.
     /// kHcFp8: opt-in row-scaled FP8 E4M3 Hyper-Connection rows (--hc-fp8 / STRATA_POLY_HC_FP8=1) on CUDA SM89+;
     /// quantizes eligible F32/F16/BF16/Q8_0 HC matrices at load time before fill_expert_cache() to reclaim VRAM.
-    enum Want { kF32, kFloatMat, kAnyMat, kGuessMat, kExactBF16, kHcFp8 };
+    enum Want { kF32, kFloatMat, kAnyMat, kGuessMat, kExactBF16, kHcFp8, kQ8 };
     bool hc_fp8_active() const noexcept { return hc_fp8_on_; }
     /// Upload preference for MoE shared expert projections (load_moe()) and LM head (load()).
     virtual Want shexp_want() const { return kAnyMat; }
@@ -2519,6 +2519,7 @@ protected:
 
     // device scratch: a layer's input streams, one stream, the normed input, the attention's and the FFN's output
     float *r_ = nullptr, *cur_ = nullptr, *xn_ = nullptr, *ao_ = nullptr, *fo_ = nullptr;
+    float* arch_shared_out_ = nullptr;   ///< architecture's scratch shared-expert output (NemoChonk), set in assign_scratch
     float* wf_ = nullptr;      ///< the largest BF16 matrix as floats: lin() multiplies a prompt batch by cuBLAS
     size_t bf16_max_ = 0;      ///< that matrix's values
     std::vector<Dev> mats_;    ///< the quantized matrices upload() put in VRAM, lin()'s (alloc() makes room for them)
@@ -3137,6 +3138,79 @@ private:
     void su_prefetch_scan(int il);
     void release_su_for_decode();
     void su_layer_done(int il);
+    // Batched single-up prompt path (CUDA): expert groups streamed from the host mirror across all packs of a read,
+    // with the expert cache kept resident and only the missing VRAM borrowed for the read.
+    bool su_batch_read_ = false;
+    int su_batch_n_ = 0;
+    int su_batch_rcap_ = 0;
+    int su_batch_g_ = 16;
+    size_t su_batch_gu_max_ = 0, su_batch_dn_max_ = 0;
+    size_t su_batch_ws_bytes_ = 0;
+    void* su_batch_ws_allx_ = nullptr;
+    void* su_batch_ws_upout_ = nullptr;
+    void* su_batch_ws_xqdn_ = nullptr;
+    void* su_batch_ws_down_ = nullptr;
+    void* su_batch_ws_xqall_ = nullptr;
+    static constexpr int kSuBatchRingMax = 24;
+    void* su_batch_ring_block_ = nullptr;
+    void* su_batch_ring_[kSuBatchRingMax][2] = {};
+    size_t su_batch_ring_up_cap_ = 0, su_batch_ring_down_cap_ = 0;
+    std::vector<void*> su_batch_ready_evs_, su_batch_release_evs_;
+    void* su_batch_init_rel_[kSuBatchRingMax] = {};
+    void* su_ec_done_ev_[64] = {};
+    int su_batch_ring_n_ = 2;
+    int su_copy_seq_ = 0, su_gpu_seq_ = 0, su_copy_emitted_ = 0;
+    struct SuBatchCopy {
+        int il, g0, g1;
+    };
+    std::vector<SuBatchCopy> su_batch_plan_;
+    void* su_batch_ec_ready_ev_ = nullptr;
+    void* su_batch_all_x_ = nullptr;
+    size_t su_batch_all_x_bytes_ = 0;
+    void* su_batch_all_shared_ = nullptr;
+    size_t su_batch_all_shared_bytes_ = 0;
+    void* su_batch_fo_all_ = nullptr;
+    size_t su_batch_fo_all_bytes_ = 0;
+    void* su_batch_ec_xq_ = nullptr;
+    size_t su_batch_ec_xq_bytes_ = 0;
+    size_t su_batch_ec_xq_chunk_stride_ = 0;
+    void* su_batch_bounds_dev_ = nullptr;
+    void* su_batch_from_dev_ = nullptr;
+    void* su_batch_tok_use_dev_ = nullptr;
+    void* su_batch_tok_w_dev_ = nullptr;
+    void* su_batch_at_up_dev_ = nullptr;
+    void* su_batch_at_dn_dev_ = nullptr;
+    size_t su_batch_at_cap_ = 0;
+    void* su_batch_sum_tok_dev_ = nullptr;
+    void* su_batch_sum_off_dev_ = nullptr;
+    size_t su_batch_sum_cap_ = 0;
+    size_t su_batch_meta_caps_[4] = {0, 0, 0, 0};
+    // pinned host block for the second card's chunk metadata, quantized activations and partial sums
+    void* su_ec_host_ = nullptr;
+    void* su_ec_hdev_ = nullptr;
+    size_t su_ec_host_bytes_ = 0;
+    int su_ec_chunk_tokens_ = 0, su_ec_max_chunks_ = 0, su_ec_tokens_cap_ = 0;
+    int su_ec_max_rows_ = 0, su_ec_lrows_ = 0, su_ec_ltokens_ = 0, su_batch_ec_nch_cap_ = 0;
+    size_t su_ec_chunk_stride_ = 0;
+    size_t su_ec_fo_bounds_ = 0, su_ec_fo_from_ = 0, su_ec_fo_tok_use_ = 0, su_ec_fo_tok_w_ = 0;
+    size_t su_ec_fo_at_ = 0;
+    size_t su_ec_fo_xq_ = 0;
+    size_t su_ec_off_partial_ = 0;
+    size_t su_ec_xq_bytes_ = 0, su_ec_rows_chunk_ = 0;
+    bool su_batch_ec_ok_ = false;
+    void* su_bl_ev_[64][5] = {};
+    void* su_nsu_ev_[64][2] = {};
+    int su_bl_n_ = 0;
+    bool su_batch_prepare_read(int all_tokens);
+    void su_batch_release();
+    void su_batch_emit_copy(int seq);
+    void su_batch_layer(Layer& L, int il, int n_packs, float* r0, float* d_res, size_t part, bool dev_res,
+                        bool host, size_t r_row);
+    // host staging vectors for the batched path (pageable; copied into device staging buffers per layer)
+    std::vector<int32_t> su_b_ids_;
+    std::vector<float> su_b_w_;
+    std::vector<int32_t> su_b_from_, su_b_tok_use_, su_b_bounds_compact_;
+    std::vector<float> su_b_tok_w_;
     void* su_xq_up_ = nullptr;
     void* su_up_out_ = nullptr;
     void* su_xq_down_ = nullptr;

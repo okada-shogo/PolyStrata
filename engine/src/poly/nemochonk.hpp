@@ -91,6 +91,7 @@ private:
     float* shared_x_ = nullptr;
     float* shared_out_ = nullptr;
     float* routed_x_ = nullptr;
+    bool router_precomputed_ = false;
     float* layer_in_ = nullptr;
     float* tmp_x_ = nullptr;
     float* q_attn_ = nullptr;
