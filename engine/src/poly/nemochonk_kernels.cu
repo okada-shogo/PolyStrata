@@ -8,6 +8,8 @@
 #include <cuda_runtime.h>
 
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
@@ -257,6 +259,267 @@ __global__ void gdp_rec_kernel(const float* __restrict__ qn, const float* __rest
         rec_state[(size_t) head * V * D + (size_t) col * D + j * 16 + part] = st[j];
 }
 
+// The same recurrence with each block's current row staged in shared memory once for all 8 warps (16 columns of one
+// head share the head's k/q/v/beta/decay; previously every warp loaded them from global memory itself) and the next
+// row prefetched into registers while the current row computes, hiding global-load latency behind the serial chain.
+__device__ __forceinline__ float gdp_rec_row_load(const float* __restrict__ qn, const float* __restrict__ kn,
+                                                  const float* __restrict__ vn, const float* __restrict__ beta_sig,
+                                                  const float* __restrict__ decay_in, int row, int head, int cblk,
+                                                  int heads, int idx) {
+    const int q_width = heads * 128, k_width = 3 * q_width, v_width = 3 * heads * 64;
+    if (idx < 128) return qn[(size_t) row * q_width + head * 128 + idx];
+    idx -= 128;
+    if (idx < 384) {
+        const int u = idx >> 7, d = idx & 127;
+        return kn[(size_t) row * k_width + (size_t) u * q_width + head * 128 + d];
+    }
+    idx -= 384;
+    if (idx < 48) {
+        const int u = idx >> 4, c = idx & 15;
+        return vn[(size_t) row * v_width + (size_t) u * heads * 64 + head * 64 + cblk * 16 + c];
+    }
+    idx -= 48;
+    if (idx < 3) return beta_sig[((size_t) row * heads + head) * 3 + idx];
+    return decay_in[(size_t) row * heads + head];
+}
+
+__global__ void gdp_rec_shared_kernel(const float* __restrict__ qn, const float* __restrict__ kn,
+                                      const float* __restrict__ vn, const float* __restrict__ beta_sig,
+                                      const float* __restrict__ decay_in, const float* __restrict__ gate_proj,
+                                      float* __restrict__ rec_state, float* __restrict__ out, int rows, int heads) {
+    constexpr int D = 128, V = 64, UPD = 3, CB = 16, kRowFloats = 564;
+    __shared__ float sbuf[2][576];
+    const int head = blockIdx.x >> 2, cblk = blockIdx.x & 3;
+    if (head >= heads) return;
+    const int tid = threadIdx.x;
+    const int col_local = tid >> 4, part = tid & 15;
+    const int col = cblk * CB + col_local;
+    const int q_width = heads * D, k_width = UPD * q_width, v_width = UPD * heads * V,
+              gate_width = heads * V;
+    const float scale = 1.0f / sqrtf((float) D);
+    float st[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j)
+        st[j] = rec_state[(size_t) head * V * D + (size_t) col * D + j * 16 + part];
+    float r[3];
+#pragma unroll
+    for (int i = 0; i < 3; ++i) {
+        const int idx = tid + i * 256;
+        r[i] = idx < kRowFloats ? gdp_rec_row_load(qn, kn, vn, beta_sig, decay_in, 0, head, cblk, heads, idx) : 0.f;
+        if (idx < kRowFloats) sbuf[0][idx] = r[i];
+    }
+    __syncthreads();
+    for (int row = 0; row < rows; ++row) {
+        const int cur = row & 1;
+        const bool more = row + 1 < rows;
+        if (more) {
+#pragma unroll
+            for (int i = 0; i < 3; ++i) {
+                const int idx = tid + i * 256;
+                r[i] = idx < kRowFloats
+                           ? gdp_rec_row_load(qn, kn, vn, beta_sig, decay_in, row + 1, head, cblk, heads, idx)
+                           : 0.f;
+            }
+        }
+        const float dec = sbuf[cur][563];
+#pragma unroll
+        for (int u = 0; u < UPD; ++u) {
+            const float* const kp = &sbuf[cur][128 + u * 128];
+            float kk[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) kk[j] = kp[j * 16 + part];
+            const float a0 = st[0] * kk[0] + st[1] * kk[1] + st[2] * kk[2] + st[3] * kk[3];
+            const float a1 = st[4] * kk[4] + st[5] * kk[5] + st[6] * kk[6] + st[7] * kk[7];
+            const float kv = group16_sum(a0 + a1);
+            const float decay = u == 0 ? dec : 1.0f;
+            const float sv = sbuf[cur][512 + u * 16 + col_local];
+            const float bsu = sbuf[cur][560 + u];
+            const float delta = (sv - decay * kv) * bsu;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) st[j] = decay * st[j] + kk[j] * delta;
+        }
+        const float* const qp = &sbuf[cur][0];
+        float qq[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) qq[j] = qp[j * 16 + part];
+        const float d0 = st[0] * qq[0] + st[1] * qq[1] + st[2] * qq[2] + st[3] * qq[3];
+        const float d1 = st[4] * qq[4] + st[5] * qq[5] + st[6] * qq[6] + st[7] * qq[7];
+        const float dotq = group16_sum(d0 + d1);
+        if (part == 0) {
+            const float raw = dotq * scale;
+            const float gv = gate_proj[(size_t) row * gate_width + head * V + col];
+            out[(size_t) row * gate_width + head * V + col] = raw * silu(gv);
+        }
+        if (more) {
+#pragma unroll
+            for (int i = 0; i < 3; ++i) {
+                const int idx = tid + i * 256;
+                if (idx < kRowFloats) sbuf[cur ^ 1][idx] = r[i];
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int j = 0; j < 8; ++j)
+        rec_state[(size_t) head * V * D + (size_t) col * D + j * 16 + part] = st[j];
+}
+
+// One warp a value column (32 lanes x 4 state values): twice the warps of the 16-lane form, so more of the serial
+// row loop's load and shuffle latency is hidden across columns, with half the state registers a thread.
+__global__ void gdp_rec_warp_kernel(const float* __restrict__ qn, const float* __restrict__ kn,
+                                    const float* __restrict__ vn, const float* __restrict__ beta_sig,
+                                    const float* __restrict__ decay_in, const float* __restrict__ gate_proj,
+                                    float* __restrict__ rec_state, float* __restrict__ out, int rows, int heads) {
+    constexpr int D = 128, V = 64, UPD = 3, CB = 8;
+    constexpr int BPH = V / CB;
+    const int head = blockIdx.x / BPH;
+    const int cblk = blockIdx.x - head * BPH;
+    if (head >= heads) return;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int col = cblk * CB + warp;
+    const int q_width = heads * D, k_width = UPD * q_width, v_width = UPD * heads * V,
+              gate_width = heads * V;
+    const float scale = 1.0f / sqrtf((float) D);
+    float st[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+        st[j] = rec_state[(size_t) head * V * D + (size_t) col * D + j * 32 + lane];
+    for (int row = 0; row < rows; ++row) {
+        const float dec = decay_in[(size_t) row * heads + head];
+        const float* const bsp = beta_sig + ((size_t) row * heads + head) * UPD;
+#pragma unroll
+        for (int u = 0; u < UPD; ++u) {
+            const float* const kp = kn + (size_t) row * k_width + (size_t) u * q_width + head * D;
+            float kk[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) kk[j] = kp[j * 32 + lane];
+            float d = 0.f;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) d += st[j] * kk[j];
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) d += __shfl_xor_sync(0xffffffffu, d, o);
+            const float decay = u == 0 ? dec : 1.0f;
+            const float sv = vn[(size_t) row * v_width + (size_t) u * heads * V + head * V + col];
+            const float delta = (sv - decay * d) * bsp[u];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) st[j] = decay * st[j] + kk[j] * delta;
+        }
+        const float* const qp = qn + (size_t) row * q_width + head * D;
+        float qq[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) qq[j] = qp[j * 32 + lane];
+        float dq = 0.f;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) dq += st[j] * qq[j];
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) dq += __shfl_xor_sync(0xffffffffu, dq, o);
+        if (lane == 0) {
+            const float raw = dq * scale;
+            const float gv = gate_proj[(size_t) row * gate_width + head * V + col];
+            out[(size_t) row * gate_width + head * V + col] = raw * silu(gv);
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+        rec_state[(size_t) head * V * D + (size_t) col * D + j * 32 + lane] = st[j];
+}
+
+// v2 GDP prep: channel-parallel conv4 scan over row chunks (a thread keeps its channel's 3-sample window in
+// registers and reads each input row once), then a warp-per-128-vector L2 norm of q/k, and a tiny per-(row, head)
+// beta/decay kernel.  The v1 prep ran one 256-thread block per (row, head) and read every projection row four times.
+template <int CHUNK>
+__global__ void gdp_conv_scan_kernel(const float* __restrict__ q_proj, const float* __restrict__ k_proj,
+                                     const float* __restrict__ v_proj, const float* __restrict__ conv_w,
+                                     const float* __restrict__ conv_state, float* __restrict__ qn,
+                                     float* __restrict__ kn, float* __restrict__ vn, int rows, int q_width,
+                                     int k_width, int v_width) {
+    const int total = q_width + k_width + v_width;
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= total) return;
+    const int r0 = blockIdx.y * CHUNK;
+    if (r0 >= rows) return;
+    const float* src;
+    float* dst;
+    int stride;
+    if (c < q_width) {
+        src = q_proj + c;
+        dst = qn + c;
+        stride = q_width;
+    } else if (c < q_width + k_width) {
+        src = k_proj + (c - q_width);
+        dst = kn + (c - q_width);
+        stride = k_width;
+    } else {
+        src = v_proj + (c - q_width - k_width);
+        dst = vn + (c - q_width - k_width);
+        stride = v_width;
+    }
+    const float* const w = conv_w + (size_t) c * 4;
+    float p3, p2, p1;
+    if (r0 == 0) {
+        const float* const st = conv_state + (size_t) c * 3;
+        p3 = st[0];
+        p2 = st[1];
+        p1 = st[2];
+    } else {
+        p3 = src[(size_t) (r0 - 3) * stride];
+        p2 = src[(size_t) (r0 - 2) * stride];
+        p1 = src[(size_t) (r0 - 1) * stride];
+    }
+    const int n = rows - r0 < CHUNK ? rows - r0 : CHUNK;
+    const float w0 = w[0], w1 = w[1], w2 = w[2], w3 = w[3];
+    for (int i = 0; i < n; ++i) {
+        const float x = src[(size_t) (r0 + i) * stride];
+        const float y = p3 * w0 + p2 * w1 + p1 * w2 + x * w3;
+        dst[(size_t) (r0 + i) * stride] = silu(y);
+        p3 = p2;
+        p2 = p1;
+        p1 = x;
+    }
+}
+
+__global__ void gdp_qk_norm_kernel(float* __restrict__ qn, float* __restrict__ kn, int rows, int q_width,
+                                   int k_width) {
+    const int nq = q_width / 128, nk = k_width / 128;
+    const int per_row = nq + nk;
+    const int vec = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    if (vec >= rows * per_row) return;
+    const int lane = threadIdx.x & 31;
+    const int row = vec / per_row;
+    const int vid = vec - row * per_row;
+    float* const p = vid < nq ? qn + (size_t) row * q_width + (size_t) vid * 128
+                              : kn + (size_t) row * k_width + (size_t) (vid - nq) * 128;
+    const int d = lane * 4;
+    float4 v = *reinterpret_cast<const float4*>(p + d);
+    float ss = v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
+    const float inv = rsqrtf(ss + 1e-6f);
+    v.x *= inv;
+    v.y *= inv;
+    v.z *= inv;
+    v.w *= inv;
+    *reinterpret_cast<float4*>(p + d) = v;
+}
+
+__global__ void gdp_head_params_kernel(const float* __restrict__ alpha, const float* __restrict__ beta,
+                                       const float* __restrict__ a_w, const float* __restrict__ dt_b,
+                                       float* __restrict__ beta_sig, float* __restrict__ decay_out, int rows, int heads,
+                                       bool has_decay_min, float decay_min) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= rows * heads) return;
+    const int row = idx / heads, head = idx - row * heads;
+    const float* const bp = beta + (size_t) row * 3 * heads + head;
+    float* const sp = beta_sig + (size_t) idx * 3;
+#pragma unroll
+    for (int u = 0; u < 3; ++u) sp[u] = 1.0f / (1.0f + expf(-bp[u * heads]));
+    const float al = alpha[(size_t) idx] + dt_b[head];
+    const float spv = al > 20.0f ? al : log1pf(expf(al));
+    float g = spv * a_w[head];
+    if (has_decay_min) g = fminf(fmaxf(g, decay_min), 0.0f);
+    decay_out[(size_t) idx] = expf(g);
+}
+
 // Output RMS norm of one (row, head): 64 threads, the two warp sums in the original block_sum's order.
 __global__ void gdp_norm_kernel(float* __restrict__ out, const float* __restrict__ ssm_norm, int rows, int heads,
                                 float rms_eps) {
@@ -334,6 +597,128 @@ __global__ void nemochonk_attend_kernel(const float* __restrict__ q, const uint1
                 kvv[k] = s_kv[0][kk][k * 32 + lane];
                 vvv[k] = s_kv[1][kk][k * 32 + lane];
             }
+            float d0 = 0.f, d1 = 0.f;
+            if (a0) {
+#pragma unroll
+                for (int k = 0; k < NV; ++k) d0 += q0[k] * kvv[k];
+            }
+            if (a1) {
+#pragma unroll
+                for (int k = 0; k < NV; ++k) d1 += q1[k] * kvv[k];
+            }
+            // Interleave the two heads' shuffle chains so one head's dot latency hides the other's.
+            if (a0 && a1) {
+#pragma unroll
+                for (int o = 16; o > 0; o >>= 1) {
+                    d0 += __shfl_xor_sync(0xffffffffu, d0, o);
+                    d1 += __shfl_xor_sync(0xffffffffu, d1, o);
+                }
+            } else if (a0) {
+                for (int o = 16; o > 0; o >>= 1) d0 += __shfl_xor_sync(0xffffffffu, d0, o);
+            } else if (a1) {
+                for (int o = 16; o > 0; o >>= 1) d1 += __shfl_xor_sync(0xffffffffu, d1, o);
+            }
+            if (a0) {
+                const float sc = d0 * scale;
+                if (sc > m0) {
+                    const float alpha = expf(m0 - sc);
+                    l0 = l0 * alpha + 1.0f;
+#pragma unroll
+                    for (int k = 0; k < NV; ++k) acc0[k] = acc0[k] * alpha + vvv[k];
+                    m0 = sc;
+                } else {
+                    const float pv = expf(sc - m0);
+                    l0 += pv;
+#pragma unroll
+                    for (int k = 0; k < NV; ++k) acc0[k] += pv * vvv[k];
+                }
+            }
+            if (a1) {
+                const float sc = d1 * scale;
+                if (sc > m1) {
+                    const float alpha = expf(m1 - sc);
+                    l1 = l1 * alpha + 1.0f;
+#pragma unroll
+                    for (int k = 0; k < NV; ++k) acc1[k] = acc1[k] * alpha + vvv[k];
+                    m1 = sc;
+                } else {
+                    const float pv = expf(sc - m1);
+                    l1 += pv;
+#pragma unroll
+                    for (int k = 0; k < NV; ++k) acc1[k] += pv * vvv[k];
+                }
+            }
+        }
+        __syncthreads();
+    }
+    if (a0) {
+        const float inv0 = l0 > 0.f ? 1.0f / l0 : 0.f;
+#pragma unroll
+        for (int k = 0; k < NV; ++k) out[((size_t) t * n_head + h0) * dim + k * 32 + lane] = acc0[k] * inv0;
+    }
+    if (a1) {
+        const float inv1 = l1 > 0.f ? 1.0f / l1 : 0.f;
+#pragma unroll
+        for (int k = 0; k < NV; ++k) out[((size_t) t * n_head + h1) * dim + k * 32 + lane] = acc1[k] * inv1;
+    }
+}
+
+// Split-key attention for few query rows (decode/verify): block (t, sp) computes a partial online-softmax state over
+// key slice sp of token t's keys; the merge kernel combines the splits per (token, head).
+template <int NV>
+__global__ void nemochonk_attend_split_kernel(const float* __restrict__ q, const uint16_t* __restrict__ kc,
+                                              const uint16_t* __restrict__ vc, const int32_t* __restrict__ sel,
+                                              const int32_t* __restrict__ sel_n, int sel_stride, int64_t pos,
+                                              int rows, int dim, int n_head, float scale, int splits,
+                                              float* __restrict__ scratch) {
+    constexpr int kStride = 258;
+    const int t = blockIdx.x, sp = blockIdx.y;
+    if (t >= rows || sp >= splits) return;
+    __shared__ float s_kv[2][kAttnTile][256];
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5, lane = tid & 31;
+    const int h0 = warp * 2, h1 = warp * 2 + 1;
+    const bool a0 = h0 < n_head, a1 = h1 < n_head;
+    const int64_t p = pos + t;
+    const int causal = (int) (p + 1);
+    const int ns = sel ? sel_n[t] : 0;
+    const bool use_sel = sel && ns > 0;
+    const int nkeys = use_sel ? ns : causal;
+    const int per = (nkeys + splits - 1) / splits;
+    const int kb = sp * per, ke = kb + per < nkeys ? kb + per : nkeys;
+    float q0[NV], q1[NV];
+    if (a0) {
+#pragma unroll
+        for (int k = 0; k < NV; ++k) q0[k] = q[((size_t) t * n_head + h0) * dim + k * 32 + lane];
+    }
+    if (a1) {
+#pragma unroll
+        for (int k = 0; k < NV; ++k) q1[k] = q[((size_t) t * n_head + h1) * dim + k * 32 + lane];
+    }
+    float m0 = -INFINITY, m1 = -INFINITY, l0 = 0.f, l1 = 0.f;
+    float acc0[NV] = {}, acc1[NV] = {};
+    for (int tile0 = kb; tile0 < ke; tile0 += kAttnTile) {
+        const int tkeys = ke - tile0 < kAttnTile ? ke - tile0 : kAttnTile;
+        for (int kk = 0; kk < tkeys; ++kk) {
+            const int pos_k = tile0 + kk;
+            const int key = use_sel ? sel[(size_t) t * sel_stride + pos_k] : pos_k;
+            const int kv = tid >= 128;
+            const int d2 = (tid & 127) * 2;
+            const uint16_t* src = (kv ? vc : kc) + (size_t) key * dim + d2;
+            const __half2 h = *reinterpret_cast<const __half2*>(src);
+            const float2 f = __half22float2(h);
+            float* dst = &s_kv[kv][kk][d2];
+            dst[0] = f.x;
+            dst[1] = f.y;
+        }
+        __syncthreads();
+        for (int kk = 0; kk < tkeys; ++kk) {
+            float kvv[NV], vvv[NV];
+#pragma unroll
+            for (int k = 0; k < NV; ++k) {
+                kvv[k] = s_kv[0][kk][k * 32 + lane];
+                vvv[k] = s_kv[1][kk][k * 32 + lane];
+            }
             if (a0) {
                 float d = 0.f;
 #pragma unroll
@@ -375,15 +760,54 @@ __global__ void nemochonk_attend_kernel(const float* __restrict__ q, const uint1
         }
         __syncthreads();
     }
+    float* const base0 = scratch + (((size_t) t * splits + sp) * 16 + h0) * kStride;
+    float* const base1 = scratch + (((size_t) t * splits + sp) * 16 + h1) * kStride;
     if (a0) {
-        const float inv0 = l0 > 0.f ? 1.0f / l0 : 0.f;
 #pragma unroll
-        for (int k = 0; k < NV; ++k) out[((size_t) t * n_head + h0) * dim + k * 32 + lane] = acc0[k] * inv0;
+        for (int k = 0; k < NV; ++k) base0[k * 32 + lane] = acc0[k];
+        if (lane == 0) {
+            base0[256] = m0;
+            base0[257] = l0;
+        }
     }
     if (a1) {
-        const float inv1 = l1 > 0.f ? 1.0f / l1 : 0.f;
 #pragma unroll
-        for (int k = 0; k < NV; ++k) out[((size_t) t * n_head + h1) * dim + k * 32 + lane] = acc1[k] * inv1;
+        for (int k = 0; k < NV; ++k) base1[k * 32 + lane] = acc1[k];
+        if (lane == 0) {
+            base1[256] = m1;
+            base1[257] = l1;
+        }
+    }
+}
+
+template <int NV>
+__global__ void nemochonk_attend_merge_kernel(const float* __restrict__ scratch, int splits, float* __restrict__ out,
+                                              int rows, int dim, int n_head) {
+    constexpr int kStride = 258;
+    const int t = blockIdx.x;
+    if (t >= rows) return;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int hs[2] = {warp * 2, warp * 2 + 1};
+    for (int hi = 0; hi < 2; ++hi) {
+        const int h = hs[hi];
+        if (h >= n_head) continue;
+        const float* const units = scratch + ((size_t) t * splits * 16 + h) * kStride;
+        float mg = -INFINITY;
+        for (int s = 0; s < splits; ++s) mg = fmaxf(mg, units[(size_t) s * 16 * kStride + 256]);
+        float lg = 0.f, acc[NV] = {};
+        if (mg > -INFINITY) {
+            for (int s = 0; s < splits; ++s) {
+                const float* const base = units + (size_t) s * 16 * kStride;
+                const float ms = base[256];
+                const float sc = ms > -INFINITY ? expf(ms - mg) : 0.f;
+                lg += base[257] * sc;
+#pragma unroll
+                for (int k = 0; k < NV; ++k) acc[k] += base[k * 32 + lane] * sc;
+            }
+        }
+        const float inv = lg > 0.f ? 1.0f / lg : 0.f;
+#pragma unroll
+        for (int k = 0; k < NV; ++k) out[((size_t) t * n_head + h) * dim + k * 32 + lane] = acc[k] * inv;
     }
 }
 
@@ -705,32 +1129,100 @@ void gdp_layer(const float* q_proj, const float* k_proj, const float* v_proj, co
     if (rows <= 0) return;
     if (updates != 3) throw std::invalid_argument("gdp_layer: exactly 3 householder updates are supported");
     cudaStream_t s = cs(stream);
-    gdp_prep_kernel<<<dim3(rows, heads), 256, 0, s>>>(q_proj, k_proj, v_proj, alpha, beta, conv_w, a, dt_b,
-                                                      conv_state, qn, kn, vn, beta_sig, decay, rows, heads,
-                                                      has_decay_min, decay_min);
-    ck("gdp_prep");
+    static const bool gdp_trace = [] {
+        const char* v = std::getenv("STRATA_GDP_TRACE");
+        return v && v[0] == '1';
+    }();
+    static cudaEvent_t tev[5] = {};
+    if (gdp_trace && !tev[0])
+        for (int i = 0; i < 5; ++i) cudaEventCreate(&tev[i]);
+    static const bool gdp_v2 = [] {
+        const char* v = std::getenv("STRATA_GDP_V2");
+        return v && v[0] == '1';
+    }();
+    static const bool gdp_rec32 = [] {
+        const char* v = std::getenv("STRATA_GDP_REC32");
+        return v && v[0] == '1';
+    }();
+    static const bool gdp_rec_smem = [] {
+        const char* v = std::getenv("STRATA_GDP_REC_SMEM");
+        return !(v && v[0] == '0');
+    }();
     const int q_width = heads * 128, k_width = updates * q_width, v_width = updates * heads * 64;
     const int total = q_width + k_width + v_width;
+    if (gdp_trace) cudaEventRecord(tev[0], s);
+    if (!gdp_v2) {
+        gdp_prep_kernel<<<dim3(rows, heads), 256, 0, s>>>(q_proj, k_proj, v_proj, alpha, beta, conv_w, a, dt_b,
+                                                          conv_state, qn, kn, vn, beta_sig, decay, rows, heads,
+                                                          has_decay_min, decay_min);
+    } else {
+        gdp_head_params_kernel<<<grid(rows * heads, 256), 256, 0, s>>>(alpha, beta, a, dt_b, beta_sig, decay, rows,
+                                                                       heads, has_decay_min, decay_min);
+        gdp_conv_scan_kernel<64><<<dim3(grid(total, 256), grid(rows, 64)), 256, 0, s>>>(
+            q_proj, k_proj, v_proj, conv_w, conv_state, qn, kn, vn, rows, q_width, k_width, v_width);
+        gdp_qk_norm_kernel<<<grid(rows * ((q_width + k_width) / 128), 8), 256, 0, s>>>(qn, kn, rows, q_width, k_width);
+    }
+    ck("gdp_prep");
+    if (gdp_trace) cudaEventRecord(tev[1], s);
     gdp_state_kernel<<<(total + 255) / 256, 256, 0, s>>>(q_proj, k_proj, v_proj, conv_state, rows, q_width, k_width,
                                                          v_width);
     ck("gdp_state");
-    gdp_rec_kernel<<<heads * 4, 256, 0, s>>>(qn, kn, vn, beta_sig, decay, gate_proj, rec_state, out, rows, heads);
+    if (gdp_trace) cudaEventRecord(tev[2], s);
+    if (gdp_rec_smem)
+        gdp_rec_shared_kernel<<<heads * 4, 256, 0, s>>>(qn, kn, vn, beta_sig, decay, gate_proj, rec_state, out, rows,
+                                                         heads);
+    else if (gdp_rec32)
+        gdp_rec_warp_kernel<<<heads * 8, 256, 0, s>>>(qn, kn, vn, beta_sig, decay, gate_proj, rec_state, out, rows,
+                                                       heads);
+    else
+        gdp_rec_kernel<<<heads * 4, 256, 0, s>>>(qn, kn, vn, beta_sig, decay, gate_proj, rec_state, out, rows, heads);
     ck("gdp_rec");
+    if (gdp_trace) cudaEventRecord(tev[3], s);
     gdp_norm_kernel<<<rows * heads, 64, 0, s>>>(out, ssm_norm, rows, heads, rms_eps);
     ck("gdp_norm");
+    if (gdp_trace) {
+        cudaEventRecord(tev[4], s);
+        cudaEventSynchronize(tev[4]);
+        float t[4] = {};
+        for (int i = 0; i < 4; ++i) cudaEventElapsedTime(&t[i], tev[i], tev[i + 1]);
+        std::fprintf(stderr, "GDPTRACE n=%d prep=%.3f state=%.3f rec=%.3f norm=%.3f\n", rows, t[0], t[1], t[2], t[3]);
+    }
 }
 
 void nemochonk_attend(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, const int32_t* sel,
                       const int32_t* sel_n, int sel_stride, int64_t pos, int rows, float* out, int dim, int n_head,
-                      float scale, void* stream) {
+                      float scale, void* stream, float* split_scratch, size_t split_floats) {
     if (rows <= 0) return;
     if (dim % 32 != 0 || dim > 256 || n_head % 2 != 0 || n_head > 16)
         throw std::invalid_argument("nemochonk_attend: dim must be a multiple of 32 up to 256 and heads even up to 16");
+    const int64_t ctx = pos + rows;
+    int splits = 1;
+    static const bool split_on = [] {
+        const char* v = std::getenv("STRATA_ATTN_SPLIT");
+        return !(v && v[0] == '0');
+    }();
+    if (split_scratch && split_on && rows <= 8 && ctx >= 128) {
+        int maxs = 64 / rows;
+        if (maxs > 32) maxs = 32;
+        int want = (int) (ctx / 64);
+        if (want > maxs) want = maxs;
+        if (want < 2) want = 2;
+        if (split_floats >= (size_t) rows * (size_t) want * 16u * 258u) splits = want;
+    }
     switch (dim / 32) {
 #define NEMO_ATTN_CASE(N)                                                                                       \
     case N:                                                                                                     \
-        nemochonk_attend_kernel<N><<<rows, 256, 0, cs(stream)>>>(q, k_cache, v_cache, sel, sel_n, sel_stride,  \
-                                                                  pos, rows, out, dim, n_head, scale);           \
+        if (splits > 1) {                                                                                       \
+            nemochonk_attend_split_kernel<N><<<dim3(rows, splits), 256, 0, cs(stream)>>>(                      \
+                q, k_cache, v_cache, sel, sel_n, sel_stride, pos, rows, dim, n_head, scale, splits,             \
+                split_scratch);                                                                                 \
+            nemochonk_attend_merge_kernel<N><<<rows, 256, 0, cs(stream)>>>(split_scratch, splits, out, rows,    \
+                                                                           dim, n_head);                        \
+        } else {                                                                                                \
+            nemochonk_attend_kernel<N><<<rows, 256, 0, cs(stream)>>>(q, k_cache, v_cache, sel, sel_n,           \
+                                                                      sel_stride, pos, rows, out, dim, n_head, \
+                                                                      scale);                                   \
+        }                                                                                                       \
         break;
         NEMO_ATTN_CASE(1)
         NEMO_ATTN_CASE(2)

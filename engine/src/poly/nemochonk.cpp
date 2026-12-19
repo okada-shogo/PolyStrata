@@ -303,6 +303,7 @@ void Nemochonk::alloc_caches() {
         idx_ws_cap_ = std::max<size_t>(size_t(4) << 20, (size_t) std::max(1, opt_.max_context));
         idx_score_ = (float*) dmalloc(idx_ws_cap_ * sizeof(float), "indexer scores");
     }
+    if (!attn_split_) attn_split_ = (float*) dmalloc((size_t) 64 * 16 * 258 * sizeof(float), "attention splits");
 }
 
 void Nemochonk::assign_scratch() {
@@ -374,7 +375,7 @@ void Nemochonk::attention_layer(Block& B, int il, int n) {
     T.mark(14, st_);
     const float scale = 1.0f / std::sqrt((float) head_dim_);
     nemochonk_attend(q_attn_, B.k_cache, B.v_cache, sel_, sel_n_, sel_stride_, pos_, n, attn_o_, head_dim_, n_head_,
-                     scale, st_);
+                     scale, st_, attn_split_, (size_t) 64 * 16 * 258);
     T.mark(15, st_);
     lin(B.wo, attn_o_, ao_, n);
     T.mark(16, st_);

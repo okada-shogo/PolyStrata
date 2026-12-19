@@ -116,6 +116,7 @@ private:
     int32_t* sel_n_ = nullptr;
     float* idx_score_ = nullptr;
     size_t idx_ws_cap_ = 0;
+    float* attn_split_ = nullptr;   ///< partial online-softmax states of the split-key decode attention path
 };
 
 }  // namespace strata::poly
