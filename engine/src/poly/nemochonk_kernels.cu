@@ -94,184 +94,185 @@ __global__ void hc_static_write_kernel(const float* __restrict__ update, const f
 
 // ---------------------------------------------------------------- GDP recurrence
 
-__device__ __forceinline__ float group4_sum(float x) {
+__device__ __forceinline__ float group16_sum(float x) {
     x += __shfl_xor_sync(0xffffffffu, x, 1);
     x += __shfl_xor_sync(0xffffffffu, x, 2);
+    x += __shfl_xor_sync(0xffffffffu, x, 4);
+    x += __shfl_xor_sync(0xffffffffu, x, 8);
     return x;
 }
 
-// One block a head, 256 threads.  Each thread owns 32 of the 128 key dimensions of one value column
-// (64 columns x 4 parts): the recurrent state lives in registers and the 4 partial dot products of a
-// column are reduced with two shuffle-xor steps inside a warp.  The activation vector's conv+norm runs
-// on 128 threads; its 128 values and the 3 x 64 value-conv outputs are communicated through shared memory.
-__global__ void gdp_layer_kernel(const float* __restrict__ q_proj, const float* __restrict__ k_proj,
-                                 const float* __restrict__ v_proj, const float* __restrict__ alpha,
-                                 const float* __restrict__ beta, const float* __restrict__ conv_w,
-                                 const float* __restrict__ a_w, const float* __restrict__ dt_b,
-                                 const float* __restrict__ gate_proj, const float* __restrict__ ssm_norm,
-                                 float* __restrict__ conv_state, float* __restrict__ rec_state,
-                                 float* __restrict__ out, int rows, int heads, int updates, float rms_eps,
-                                 bool has_decay_min, float decay_min) {
+// ---- GDP in four launches: conv+norm per (row, head) (parallel over rows), conv-state writeback,
+// barrier-free column recurrence (4 blocks a head, 16 columns each, 16 lanes a column), and the output RMS norm.
+__device__ __forceinline__ float gdp_conv_at(const float* __restrict__ xp, const float* __restrict__ st,
+                                             const float* __restrict__ w, int row, int stride) {
+    const float xm3 = row >= 3 ? xp[(size_t) (row - 3) * stride] : st[row];
+    const float xm2 = row >= 2 ? xp[(size_t) (row - 2) * stride] : st[row + 1];
+    const float xm1 = row >= 1 ? xp[(size_t) (row - 1) * stride] : st[row + 2];
+    const float x = xp[(size_t) row * stride];
+    return xm3 * w[0] + xm2 * w[1] + xm1 * w[2] + x * w[3];
+}
+
+__global__ void gdp_prep_kernel(const float* __restrict__ q_proj, const float* __restrict__ k_proj,
+                                const float* __restrict__ v_proj, const float* __restrict__ alpha,
+                                const float* __restrict__ beta, const float* __restrict__ conv_w,
+                                const float* __restrict__ a_w, const float* __restrict__ dt_b,
+                                const float* __restrict__ conv_state, float* __restrict__ qn,
+                                float* __restrict__ kn, float* __restrict__ vn, float* __restrict__ beta_sig,
+                                float* __restrict__ decay_out, int rows, int heads, bool has_decay_min,
+                                float decay_min) {
     constexpr int D = 128, V = 64, UPD = 3;
-    __shared__ float s_q[D];    // index j*4 + part (j = 0..31, part = 0..3)
-    __shared__ float s_k[D];
-    __shared__ float s_v[UPD * V];
-    __shared__ float s_rawout[V];
-    __shared__ float red[8];
-    __shared__ float s_beta[UPD];
-    __shared__ float s_decay;
+    const int row = blockIdx.x, head = blockIdx.y;
+    if (row >= rows || head >= heads) return;
     const int tid = threadIdx.x;
-    const int head = blockIdx.x;
-    if (head >= heads) return;
-    const int warp = tid >> 5, lane = tid & 31;
-    const int col = warp * 8 + (lane >> 2);
-    const int part = lane & 3;
-    const int q_width = heads * D;
-    const int k_width = UPD * q_width;
-    const int v_width = UPD * heads * V;
-    const int gate_width = heads * V;
-    const int beta_width = UPD * heads;
-    const float scale = 1.0f / sqrtf((float) D);
-
-    // ---- persistent state in registers ----
-    float st[32];
-#pragma unroll
-    for (int j = 0; j < 32; ++j)
-        st[j] = rec_state[(size_t) head * V * D + (size_t) col * D + part * 32 + j];
-
-    // q/k conv state (threads 0..127 own one key dimension) and v conv state (threads 0..191 own one
-    // update x column channel); updated across all rows of the call and written back at the end.
-    float qs[3], qw[4];
-    float ks[UPD][3], kw[UPD][4];
-    const int vd = tid;   // valid < 128
-    if (tid < D) {
-        const int cq = head * D + vd;
-#pragma unroll
-        for (int j = 0; j < 3; ++j) qs[j] = conv_state[(size_t) cq * 3 + j];
-#pragma unroll
-        for (int j = 0; j < 4; ++j) qw[j] = conv_w[(size_t) cq * 4 + j];
-        const int ck0 = q_width + head * D + vd;
-#pragma unroll
-        for (int u = 0; u < UPD; ++u) {
-            const int c = ck0 + u * q_width;
-#pragma unroll
-            for (int j = 0; j < 3; ++j) ks[u][j] = conv_state[(size_t) c * 3 + j];
-#pragma unroll
-            for (int j = 0; j < 4; ++j) kw[u][j] = conv_w[(size_t) c * 4 + j];
-        }
-    }
-    float vs[3], vw[4];
-    const int vch = tid;   // valid < UPD*V = 192
+    const int q_width = heads * D, k_width = UPD * q_width, v_width = UPD * heads * V;
+    const int gate_width = heads * V, beta_width = UPD * heads;
+    __shared__ float red[8];
     if (tid < UPD * V) {
         const int u = tid / V, vc = tid - u * V;
         const int c = q_width + UPD * q_width + u * heads * V + head * V + vc;
-#pragma unroll
-        for (int j = 0; j < 3; ++j) vs[j] = conv_state[(size_t) c * 3 + j];
-#pragma unroll
-        for (int j = 0; j < 4; ++j) vw[j] = conv_w[(size_t) c * 4 + j];
+        const float* const vp = v_proj + u * heads * V + head * V + vc;
+        const float y = gdp_conv_at(vp, conv_state + (size_t) c * 3, conv_w + (size_t) c * 4, row, v_width);
+        vn[(size_t) row * v_width + u * heads * V + head * V + vc] = silu(y);
     }
-    const float a_w_head = a_w[head], dt_b_head = dt_b[head];
-
-    for (int row = 0; row < rows; ++row) {
-        if (tid < UPD) {
-            const float b = beta[(size_t) row * beta_width + tid * heads + head];
-            s_beta[tid] = 1.0f / (1.0f + expf(-b));
-        }
-        if (tid == 0) {
-            const float al = alpha[(size_t) row * heads + head] + dt_b_head;
-            const float sp = al > 20.0f ? al : log1pf(expf(al));
-            float g = sp * a_w_head;
-            if (has_decay_min) g = fminf(fmaxf(g, decay_min), 0.0f);
-            s_decay = expf(g);
-        }
-        if (tid < UPD * V) {
-            const int u = tid / V, vc = tid - u * V;
-            const float xv = v_proj[(size_t) row * v_width + u * heads * V + head * V + vc];
-            s_v[tid] = conv_step(xv, vs, vw);
-        }
-        // q conv + L2 norm (all threads take part in block_sum; only 0..127 compute a value)
-        float qval = 0.f;
-        if (tid < D) qval = conv_step(q_proj[(size_t) row * q_width + head * D + vd], qs, qw);
-        const float qss = block_sum(qval * qval, red);
+    float qval = 0.f;
+    if (tid < D) {
+        const int c = head * D + tid;
+        const float y = gdp_conv_at(q_proj + head * D + tid, conv_state + (size_t) c * 3, conv_w + (size_t) c * 4,
+                                    row, q_width);
+        qval = silu(y);
+    }
+    const float qss = block_sum(qval * qval, red);
+    if (tid < D) qn[(size_t) row * q_width + head * D + tid] = qval * rsqrtf(qss + 1e-6f);
+#pragma unroll
+    for (int u = 0; u < UPD; ++u) {
+        float kraw = 0.f;
         if (tid < D) {
-            const int p = tid >> 5, j = tid & 31;
-            s_q[j * 4 + p] = qval * rsqrtf(qss + 1e-6f);
+            const int c = q_width + u * q_width + head * D + tid;
+            const float y = gdp_conv_at(k_proj + (size_t) u * q_width + head * D + tid,
+                                        conv_state + (size_t) c * 3, conv_w + (size_t) c * 4, row, k_width);
+            kraw = silu(y);
         }
+        const float kss = block_sum(kraw * kraw, red);
+        if (tid < D)
+            kn[(size_t) row * k_width + (size_t) u * q_width + head * D + tid] = kraw * rsqrtf(kss + 1e-6f);
+    }
+    if (tid < UPD) {
+        const float b = beta[(size_t) row * beta_width + tid * heads + head];
+        beta_sig[((size_t) row * heads + head) * UPD + tid] = 1.0f / (1.0f + expf(-b));
+    }
+    if (tid == 0) {
+        const float al = alpha[(size_t) row * heads + head] + dt_b[head];
+        const float sp = al > 20.0f ? al : log1pf(expf(al));
+        float g = sp * a_w[head];
+        if (has_decay_min) g = fminf(fmaxf(g, decay_min), 0.0f);
+        decay_out[(size_t) row * heads + head] = expf(g);
+    }
+}
 
+__global__ void gdp_state_kernel(const float* __restrict__ q_proj, const float* __restrict__ k_proj,
+                                 const float* __restrict__ v_proj, float* __restrict__ conv_state, int rows,
+                                 int q_width, int k_width, int v_width) {
+    const int total = q_width + k_width + v_width;
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= total || rows <= 0) return;
+    const float* base;
+    int stride, off;
+    if (c < q_width) {
+        base = q_proj;
+        stride = q_width;
+        off = c;
+    } else if (c < q_width + k_width) {
+        base = k_proj;
+        stride = k_width;
+        off = c - q_width;
+    } else {
+        base = v_proj;
+        stride = v_width;
+        off = c - q_width - k_width;
+    }
+    float* const st = conv_state + (size_t) c * 3;
+    float nv[3];
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+        const int rr = rows - 3 + j;
+        nv[j] = rr >= 0 ? base[(size_t) rr * stride + off] : st[3 + rr];
+    }
+    st[0] = nv[0];
+    st[1] = nv[1];
+    st[2] = nv[2];
+}
+
+__global__ void gdp_rec_kernel(const float* __restrict__ qn, const float* __restrict__ kn,
+                               const float* __restrict__ vn, const float* __restrict__ beta_sig,
+                               const float* __restrict__ decay_in, const float* __restrict__ gate_proj,
+                               float* __restrict__ rec_state, float* __restrict__ out, int rows, int heads) {
+    constexpr int D = 128, V = 64, UPD = 3, CB = 16;
+    const int head = blockIdx.x >> 2, cblk = blockIdx.x & 3;
+    if (head >= heads) return;
+    const int tid = threadIdx.x;
+    const int col_local = tid >> 4;
+    const int part = tid & 15;
+    const int col = cblk * CB + col_local;
+    const int q_width = heads * D, k_width = UPD * q_width, v_width = UPD * heads * V,
+              gate_width = heads * V;
+    const float scale = 1.0f / sqrtf((float) D);
+    float st[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j)
+        st[j] = rec_state[(size_t) head * V * D + (size_t) col * D + j * 16 + part];
+    for (int row = 0; row < rows; ++row) {
+        const float dec = decay_in[(size_t) row * heads + head];
+        const float* const bsp = beta_sig + ((size_t) row * heads + head) * UPD;
 #pragma unroll
         for (int u = 0; u < UPD; ++u) {
-            float kraw = 0.f;
-            if (tid < D) kraw = conv_step(k_proj[(size_t) row * k_width + u * q_width + head * D + vd], ks[u], kw[u]);
-            const float kss = block_sum(kraw * kraw, red);
-            if (tid < D) {
-                const int p = tid >> 5, j = tid & 31;
-                s_k[j * 4 + p] = kraw * rsqrtf(kss + 1e-6f);
-            }
-            __syncthreads();
-            const float decay = u == 0 ? s_decay : 1.0f;
-            const float bv = s_beta[u];
-            const float sv = s_v[u * V + col];
-            float kv0 = 0.f, kv1 = 0.f, kv2 = 0.f, kv3 = 0.f;
+            const float* const kp = kn + (size_t) row * k_width + (size_t) u * q_width + head * D;
+            float kk[8];
 #pragma unroll
-            for (int j = 0; j < 32; j += 4) {
-                const float k0 = s_k[(j + 0) * 4 + part], k1 = s_k[(j + 1) * 4 + part];
-                const float k2 = s_k[(j + 2) * 4 + part], k3 = s_k[(j + 3) * 4 + part];
-                kv0 += st[j + 0] * k0;
-                kv1 += st[j + 1] * k1;
-                kv2 += st[j + 2] * k2;
-                kv3 += st[j + 3] * k3;
-            }
-            const float kv = group4_sum((kv0 + kv1) + (kv2 + kv3));
-            const float delta = (sv - decay * kv) * bv;
+            for (int j = 0; j < 8; ++j) kk[j] = kp[j * 16 + part];
+            const float a0 = st[0] * kk[0] + st[1] * kk[1] + st[2] * kk[2] + st[3] * kk[3];
+            const float a1 = st[4] * kk[4] + st[5] * kk[5] + st[6] * kk[6] + st[7] * kk[7];
+            const float kv = group16_sum(a0 + a1);
+            const float decay = u == 0 ? dec : 1.0f;
+            const float sv = vn[(size_t) row * v_width + (size_t) u * heads * V + head * V + col];
+            const float delta = (sv - decay * kv) * bsp[u];
 #pragma unroll
-            for (int j = 0; j < 32; ++j) st[j] = decay * st[j] + s_k[j * 4 + part] * delta;
-            if (u == UPD - 1) {
-                float dq0 = 0.f, dq1 = 0.f, dq2 = 0.f, dq3 = 0.f;
-#pragma unroll
-                for (int j = 0; j < 32; j += 4) {
-                    dq0 += st[j + 0] * s_q[(j + 0) * 4 + part];
-                    dq1 += st[j + 1] * s_q[(j + 1) * 4 + part];
-                    dq2 += st[j + 2] * s_q[(j + 2) * 4 + part];
-                    dq3 += st[j + 3] * s_q[(j + 3) * 4 + part];
-                }
-                const float dotq = group4_sum((dq0 + dq1) + (dq2 + dq3));
-                if (part == 0) {
-                    const float raw = dotq * scale;
-                    const float gv = gate_proj[(size_t) row * gate_width + head * V + col];
-                    s_rawout[col] = raw * silu(gv);
-                }
-            }
+            for (int j = 0; j < 8; ++j) st[j] = decay * st[j] + kk[j] * delta;
         }
-        __syncthreads();
-        const float rv = tid < V ? s_rawout[tid] : 0.f;
-        const float ss = block_sum(rv * rv, red);
-        if (tid < V) {
-            out[(size_t) row * gate_width + head * V + tid] =
-                s_rawout[tid] * rsqrtf(ss / (float) V + rms_eps) * ssm_norm[head * V + tid];
+        const float* const qp = qn + (size_t) row * q_width + head * D;
+        float qq[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) qq[j] = qp[j * 16 + part];
+        const float d0 = st[0] * qq[0] + st[1] * qq[1] + st[2] * qq[2] + st[3] * qq[3];
+        const float d1 = st[4] * qq[4] + st[5] * qq[5] + st[6] * qq[6] + st[7] * qq[7];
+        const float dotq = group16_sum(d0 + d1);
+        if (part == 0) {
+            const float raw = dotq * scale;
+            const float gv = gate_proj[(size_t) row * gate_width + head * V + col];
+            out[(size_t) row * gate_width + head * V + col] = raw * silu(gv);
         }
     }
+#pragma unroll
+    for (int j = 0; j < 8; ++j)
+        rec_state[(size_t) head * V * D + (size_t) col * D + j * 16 + part] = st[j];
+}
 
-#pragma unroll
-    for (int j = 0; j < 32; ++j)
-        rec_state[(size_t) head * V * D + (size_t) col * D + part * 32 + j] = st[j];
-    if (tid < D) {
-        const int cq = head * D + vd;
-#pragma unroll
-        for (int j = 0; j < 3; ++j) conv_state[(size_t) cq * 3 + j] = qs[j];
-        const int ck0 = q_width + head * D + vd;
-#pragma unroll
-        for (int u = 0; u < UPD; ++u) {
-            const int c = ck0 + u * q_width;
-#pragma unroll
-            for (int j = 0; j < 3; ++j) conv_state[(size_t) c * 3 + j] = ks[u][j];
-        }
-    }
-    if (tid < UPD * V) {
-        const int u = tid / V, vc = tid - u * V;
-        const int c = q_width + UPD * q_width + u * heads * V + head * V + vc;
-#pragma unroll
-        for (int j = 0; j < 3; ++j) conv_state[(size_t) c * 3 + j] = vs[j];
-    }
+// Output RMS norm of one (row, head): 64 threads, the two warp sums in the original block_sum's order.
+__global__ void gdp_norm_kernel(float* __restrict__ out, const float* __restrict__ ssm_norm, int rows, int heads,
+                                float rms_eps) {
+    const int row_head = blockIdx.x;
+    const int head = row_head % heads;
+    const int row = row_head / heads;
+    const int tid = threadIdx.x;
+    const int gate_width = heads * 64;
+    float* const p = out + (size_t) row * gate_width + head * 64;
+    __shared__ float part[2];
+    const float x = p[tid];
+    const float w = warp_sum(x * x);
+    if ((tid & 31) == 0) part[tid >> 5] = w;
+    __syncthreads();
+    const float ss = part[0] + part[1];
+    p[tid] = x * rsqrtf(ss / 64.0f + rms_eps) * ssm_norm[head * 64 + tid];
 }
 
 // ---------------------------------------------------------------- DSA attention
@@ -339,13 +340,18 @@ __global__ void nemochonk_attend_kernel(const float* __restrict__ q, const uint1
                 for (int k = 0; k < NV; ++k) d += q0[k] * kvv[k];
                 for (int o = 16; o > 0; o >>= 1) d += __shfl_xor_sync(0xffffffffu, d, o);
                 const float sc = d * scale;
-                const float nm = fmaxf(m0, sc);
-                const float alpha = expf(m0 - nm);
-                const float pv = expf(sc - nm);
-                l0 = l0 * alpha + pv;
+                if (sc > m0) {
+                    const float alpha = expf(m0 - sc);
+                    l0 = l0 * alpha + 1.0f;
 #pragma unroll
-                for (int k = 0; k < NV; ++k) acc0[k] = acc0[k] * alpha + pv * vvv[k];
-                m0 = nm;
+                    for (int k = 0; k < NV; ++k) acc0[k] = acc0[k] * alpha + vvv[k];
+                    m0 = sc;
+                } else {
+                    const float pv = expf(sc - m0);
+                    l0 += pv;
+#pragma unroll
+                    for (int k = 0; k < NV; ++k) acc0[k] += pv * vvv[k];
+                }
             }
             if (a1) {
                 float d = 0.f;
@@ -353,13 +359,18 @@ __global__ void nemochonk_attend_kernel(const float* __restrict__ q, const uint1
                 for (int k = 0; k < NV; ++k) d += q1[k] * kvv[k];
                 for (int o = 16; o > 0; o >>= 1) d += __shfl_xor_sync(0xffffffffu, d, o);
                 const float sc = d * scale;
-                const float nm = fmaxf(m1, sc);
-                const float alpha = expf(m1 - nm);
-                const float pv = expf(sc - nm);
-                l1 = l1 * alpha + pv;
+                if (sc > m1) {
+                    const float alpha = expf(m1 - sc);
+                    l1 = l1 * alpha + 1.0f;
 #pragma unroll
-                for (int k = 0; k < NV; ++k) acc1[k] = acc1[k] * alpha + pv * vvv[k];
-                m1 = nm;
+                    for (int k = 0; k < NV; ++k) acc1[k] = acc1[k] * alpha + vvv[k];
+                    m1 = sc;
+                } else {
+                    const float pv = expf(sc - m1);
+                    l1 += pv;
+#pragma unroll
+                    for (int k = 0; k < NV; ++k) acc1[k] += pv * vvv[k];
+                }
             }
         }
         __syncthreads();
@@ -644,14 +655,25 @@ void hc_static_write(const float* update, const float* write_w, const float* mix
 
 void gdp_layer(const float* q_proj, const float* k_proj, const float* v_proj, const float* alpha,
                const float* beta, const float* conv_w, const float* a, const float* dt_b, const float* gate_proj,
-               const float* ssm_norm, float* conv_state, float* rec_state, float* out, int rows, int heads,
-               int updates, float rms_eps, bool has_decay_min, float decay_min, void* stream) {
+               const float* ssm_norm, float* qn, float* kn, float* vn, float* beta_sig, float* decay,
+               float* conv_state, float* rec_state, float* out, int rows, int heads, int updates, float rms_eps,
+               bool has_decay_min, float decay_min, void* stream) {
     if (rows <= 0) return;
     if (updates != 3) throw std::invalid_argument("gdp_layer: exactly 3 householder updates are supported");
-    gdp_layer_kernel<<<heads, 256, 0, cs(stream)>>>(q_proj, k_proj, v_proj, alpha, beta, conv_w, a, dt_b, gate_proj,
-                                                    ssm_norm, conv_state, rec_state, out, rows, heads, updates, rms_eps,
-                                                    has_decay_min, decay_min);
-    ck("gdp_layer");
+    cudaStream_t s = cs(stream);
+    gdp_prep_kernel<<<dim3(rows, heads), 256, 0, s>>>(q_proj, k_proj, v_proj, alpha, beta, conv_w, a, dt_b,
+                                                      conv_state, qn, kn, vn, beta_sig, decay, rows, heads,
+                                                      has_decay_min, decay_min);
+    ck("gdp_prep");
+    const int q_width = heads * 128, k_width = updates * q_width, v_width = updates * heads * 64;
+    const int total = q_width + k_width + v_width;
+    gdp_state_kernel<<<(total + 255) / 256, 256, 0, s>>>(q_proj, k_proj, v_proj, conv_state, rows, q_width, k_width,
+                                                         v_width);
+    ck("gdp_state");
+    gdp_rec_kernel<<<heads * 4, 256, 0, s>>>(qn, kn, vn, beta_sig, decay, gate_proj, rec_state, out, rows, heads);
+    ck("gdp_rec");
+    gdp_norm_kernel<<<rows * heads, 64, 0, s>>>(out, ssm_norm, rows, heads, rms_eps);
+    ck("gdp_norm");
 }
 
 void nemochonk_attend(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, const int32_t* sel,
@@ -700,6 +722,100 @@ void nemochonk_idx_select_rows(const float* q_rows, const float* w_rows, const u
                                                           base_pos, top_k, dim, heads, wscale, sel_stride,
                                                           score_stride);
     ck("nemochonk_idx_select_rows");
+}
+
+__global__ void copy_host_to_dev_kernel(float* __restrict__ d, const float* __restrict__ h, int64_t n) {
+    const int64_t n4 = n >> 2;
+    const int64_t stride = (int64_t) gridDim.x * blockDim.x;
+    float4* __restrict__ d4 = reinterpret_cast<float4*>(d);
+    const float4* __restrict__ h4 = reinterpret_cast<const float4*>(h);
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += stride) d4[i] = h4[i];
+    if ((n & 3) && blockIdx.x == 0 && threadIdx.x < (int) (n & 3)) {
+        const int64_t j = (n4 << 2) + threadIdx.x;
+        d[j] = h[j];
+    }
+}
+
+void nemochonk_copy_host_to_dev(float* dst_dev, const float* src_mapped, int64_t floats, void* stream) {
+    if (floats < 0) throw std::invalid_argument("nemochonk_copy_host_to_dev: negative size");
+    if (floats == 0) return;
+    copy_host_to_dev_kernel<<<64, 256, 0, cs(stream)>>>(dst_dev, src_mapped, floats);
+    ck("nemochonk_copy_host_to_dev");
+}
+
+__global__ void copy_dev_to_host_kernel(int32_t* __restrict__ d, const int32_t* __restrict__ s, int64_t n,
+                                        int tail, const int8_t* __restrict__ sb, int8_t* __restrict__ db) {
+    const int64_t stride = (int64_t) gridDim.x * blockDim.x;
+    const int64_t n4 = n >> 2;
+    int4* __restrict__ d4 = reinterpret_cast<int4*>(d);
+    const int4* __restrict__ s4 = reinterpret_cast<const int4*>(s);
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += stride) d4[i] = s4[i];
+    for (int i = threadIdx.x; i < (int) (n & 3) && blockIdx.x == 0; i += blockDim.x) {
+        const int64_t k = (n4 << 2) + i;
+        reinterpret_cast<int32_t*>(d)[k] = reinterpret_cast<const int32_t*>(s)[k];
+    }
+    if (tail && blockIdx.x == 0 && threadIdx.x < tail) {
+        const int64_t off = n * 4 + threadIdx.x;
+        db[off] = sb[off];
+    }
+    __threadfence_system();
+}
+
+void nemochonk_copy_dev_to_host(int32_t* dst_mapped, const int32_t* src_dev, int64_t ints, void* stream) {
+    if (ints < 0) throw std::invalid_argument("nemochonk_copy_dev_to_host: negative size");
+    if (ints == 0) return;
+    copy_dev_to_host_kernel<<<64, 256, 0, cs(stream)>>>(dst_mapped, src_dev, ints, 0,
+                                                        reinterpret_cast<const int8_t*>(src_dev),
+                                                        reinterpret_cast<int8_t*>(dst_mapped));
+    ck("nemochonk_copy_dev_to_host");
+}
+
+__global__ void copy_router_kernel(float* __restrict__ hrl, const float* __restrict__ rl, float* __restrict__ hx,
+                                   const float* __restrict__ xn, int rl_n, int x_n) {
+    const int stride = gridDim.x * blockDim.x;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < rl_n; i += stride) hrl[i] = rl[i];
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < x_n; i += stride) hx[i] = xn[i];
+}
+
+void nemochonk_copy_router(float* h_rl_dev, const float* rl, float* h_x_dev, const float* xn, int rl_count, int x_count,
+                           void* stream) {
+    if (rl_count < 0 || x_count < 0) throw std::invalid_argument("nemochonk_copy_router: negative size");
+    if (rl_count == 0 && x_count == 0) return;
+    copy_router_kernel<<<64, 256, 0, cs(stream)>>>(h_rl_dev, rl, h_x_dev, xn, rl_count, x_count);
+    ck("nemochonk_copy_router");
+}
+
+__global__ void copy_meta_kernel(int32_t* __restrict__ db, int32_t* __restrict__ df, int32_t* __restrict__ du,
+                                 float* __restrict__ dw, const int32_t* __restrict__ hb, const int32_t* __restrict__ hf,
+                                 const int32_t* __restrict__ hu, const float* __restrict__ hw, int nb, int rr) {
+    const int stride = gridDim.x * blockDim.x;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < nb; i += stride) db[i] = hb[i];
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < rr; i += stride) {
+        df[i] = hf[i];
+        du[i] = hu[i];
+        dw[i] = hw[i];
+    }
+}
+
+void nemochonk_copy_meta(int32_t* d_bounds, int32_t* d_from, int32_t* d_tok_use, float* d_tok_w,
+                         const int32_t* h_bounds, const int32_t* h_from, const int32_t* h_tok_use,
+                         const float* h_tok_w, int n_bounds, int rr, void* stream) {
+    if (rr < 0 || n_bounds < 0) throw std::invalid_argument("nemochonk_copy_meta: negative size");
+    if (rr == 0 && n_bounds == 0) return;
+    copy_meta_kernel<<<64, 256, 0, cs(stream)>>>(d_bounds, d_from, d_tok_use, d_tok_w, h_bounds, h_from, h_tok_use,
+                                                 h_tok_w, n_bounds, rr);
+    ck("nemochonk_copy_meta");
+}
+
+__global__ void set_i32_pair_kernel(int32_t* dst, int32_t a, int32_t b) {
+    dst[0] = a;
+    dst[1] = b;
+}
+
+void nemochonk_set_i32_pair(int32_t* dst, int32_t a, int32_t b, void* stream) {
+    if (!dst) throw std::invalid_argument("nemochonk_set_i32_pair: null dst");
+    set_i32_pair_kernel<<<1, 1, 0, cs(stream)>>>(dst, a, b);
+    ck("nemochonk_set_i32_pair");
 }
 
 }  // namespace strata::poly

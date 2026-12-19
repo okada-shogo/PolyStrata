@@ -1651,6 +1651,9 @@ protected:
     bool input(int32_t token, int64_t row, float* dst) const;
     void embed_rows(const int32_t* tokens, int64_t pos, int n, float* rows) const;
     void lin(const Dev& w, const float* x, float* y, int n, const void* xq = nullptr, int rows_per_x = 0);
+    /// Several Q8_0 projections of the same input: one activation quantization and one segmented TC launch when
+    /// the card supports it, else the separate lin() calls in order.
+    void lin_multi(const Dev* const* ws, float* const* ys, int count, const float* x, int n);
     void lin_half(const Dev& w, const float* x, float* y, int n, const void* x_h, int rows_per_x = 0);
     /// lin(w1 -> y1) and lin(w2 -> y2) of one input, in one launch where the two are Q8_0 of one shape.
     void lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, float* y2, int n, const void* xq);
@@ -1838,6 +1841,7 @@ protected:
     int room(int n) const;
     int room_key(int n) const;
     void* dmalloc(size_t bytes, const char* what);
+    void dfree(void* p);
     /// `live`: memory that the card and the host read and write while a kernel runs (the doorbell): on HIP
     /// coherent (hipHostMallocCoherent), so the card never reads it from a cache; on CUDA all pinned memory is.
     void* hmalloc(size_t bytes, const char* what, bool live = false);
@@ -2190,6 +2194,7 @@ protected:
     bool async_return_ = false;      ///< STRATA_POLY_ASYNC_RETURN=1: async post-prefill loan return on up_
     double h2d_gbps_ = 0.0;          ///< startup H2D bandwidth probe (GB/s; 0 if unprobed)
     void* ev_ = nullptr;   ///< marks the router's copy to the host: ev_row_'s first, or a window's row's own
+    void* ev_router_ = nullptr; ///< single-up models: the router copy event, recorded before the layer's dense work
     void* ev_row_[8] = {}; ///< one for each token a window can have
     std::vector<void*> dev_allocs_, host_allocs_;
     std::unordered_map<void*, size_t> dev_alloc_sizes_;
@@ -2520,6 +2525,8 @@ protected:
 
     // pinned host buffers
     float *h_r_ = nullptr, *h_rl_ = nullptr, *h_x_ = nullptr, *h_cpu_ = nullptr, *h_logits_ = nullptr;
+    void* h_rl_dev_ = nullptr;   ///< device view of mapped h_rl_ (NemoChonk's router copy kernel writes it)
+    void* h_x_dev_ = nullptr;    ///< device view of mapped h_x_
     // Expert Deferral (--defer-rank >= 0): ping-pong host buffers for deferred inputs (doorbell) and outputs (both paths)
     float *h_x_def_[2] = {}, *h_cpu_def_[2] = {};
     int defer_slot_ = 0;
@@ -2542,6 +2549,11 @@ protected:
     uint64_t held_x_epoch_ = 0;  ///< Unique while mqx_ holds the same activation across dense INT8 projections.
 #endif
     size_t mqx_bytes_ = 0;
+    // Turing (pre-SM80) dense Q8_0/the other int8-supported types on gemm_iq_i8_grouped: activations and bounds.
+    // Kept apart from mmq_ (whose prompt buffers are sized for expert rows and which single-up architectures never use).
+    void* dense_i8_xq_ = nullptr;
+    int dense_i8_rows_ = 0;
+    int32_t* dense_i8_bounds_ = nullptr;
     int32_t *tab_ = nullptr, *h_tab_ = nullptr;   ///< a layer's row tables, in VRAM and pinned
     int32_t* iota_ = nullptr;                     ///< 0, 1, 2, ...
     int32_t *d_ex_ = nullptr, *h_ex_ = nullptr;   ///< a prompt batch's rows' experts (ExpertScales), in VRAM and pinned
@@ -3095,6 +3107,7 @@ private:
         void* down = nullptr;
         size_t up_cap = 0, down_cap = 0;
         int il = -1;
+        int resident_il = -1;   ///< layer whose weights are in this slot (reused across prompts on small cards)
         bool ready = false;
         bool waiting_upload = false;
         bool loading = false;
@@ -3102,6 +3115,7 @@ private:
         bool done = true;
         void* ready_ev = nullptr;
         void* release_ev = nullptr;
+        void* chunk_ev[2] = {};   ///< pinned upload ping-pong buffers' DMA-done events
         std::thread loader;
     };
     SuSlot su_slots_[2];
@@ -3110,7 +3124,10 @@ private:
     bool single_up_prompt_gpu(Layer& L, int il, int n);
     bool su_ensure_buffers();
     int su_slot_for(int il) const;
+    int su_arena_prefix(const Layer& L) const;
+    void su_ecard_range(int il, int& e0, int& count) const;
     void su_prefetch_scan(int il);
+    void release_su_for_decode();
     void su_layer_done(int il);
     void* su_xq_up_ = nullptr;
     void* su_up_out_ = nullptr;
@@ -3118,15 +3135,37 @@ private:
     void* su_down_out_ = nullptr;
     size_t su_xq_up_cap_ = 0, su_up_out_cap_ = 0, su_xq_down_cap_ = 0, su_down_out_cap_ = 0;
     int su_chunk_tokens_ = 0, su_chunk_uses_ = 0;
-    void* su_d_bounds_ = nullptr;
-    void* su_d_from_ = nullptr;
-    void* su_d_tok_use_ = nullptr;
-    void* su_d_tok_w_ = nullptr;
-    void* su_h_bounds_ = nullptr;
-    void* su_h_from_ = nullptr;
-    void* su_h_tok_use_ = nullptr;
-    void* su_h_tok_w_ = nullptr;
+    static constexpr int kSuMetaRing = 4;
+    void* su_d_bounds_[kSuMetaRing] = {};
+    void* su_d_from_[kSuMetaRing] = {};
+    void* su_d_tok_use_[kSuMetaRing] = {};
+    void* su_d_tok_w_[kSuMetaRing] = {};
+    void* su_h_bounds_[kSuMetaRing] = {};
+    void* su_h_from_[kSuMetaRing] = {};
+    void* su_h_tok_use_[kSuMetaRing] = {};
+    void* su_h_tok_w_[kSuMetaRing] = {};
+    void* su_hdev_bounds_[kSuMetaRing] = {};
+    void* su_hdev_from_[kSuMetaRing] = {};
+    void* su_hdev_tok_use_[kSuMetaRing] = {};
+    void* su_hdev_tok_w_[kSuMetaRing] = {};
+    void* su_meta_ev_[kSuMetaRing] = {};
+    bool su_meta_used_[kSuMetaRing] = {};
+    int su_meta_next_ = 0;
+    bool su_full_slots_ = false;
     size_t su_meta_cap_ = 0;
+    void* su_stage_[2] = {};
+    void* su_stage_ev_[2] = {};
+    size_t su_stage_cap_ = 0;
+    // Second-card (--expert-gpu) single-up prompt split: mapped host staging between the cards and the first card's
+    // ready event for the second card's stream.
+    bool su_ecard_ok_ = false;
+    void* su_ecard_xq_host_ = nullptr;
+    void* su_ecard_xq_hdev_ = nullptr;
+    size_t su_ecard_xq_bytes_ = 0;
+    void* su_ecard_down_host_ = nullptr;
+    void* su_ecard_down_hdev_ = nullptr;
+    size_t su_ecard_down_floats_ = 0;
+    void* su_ecard_ready_ev_ = nullptr;
 #endif
     void activate_cold_pool(size_t slots, size_t alloc_bytes,
                             const std::vector<PoolClassPlan>* commit_classes = nullptr);

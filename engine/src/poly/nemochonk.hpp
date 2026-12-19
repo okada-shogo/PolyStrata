@@ -106,6 +106,11 @@ private:
     float* gdp_beta_ = nullptr;
     float* gdp_gate_ = nullptr;
     float* gdp_out_ = nullptr;
+    float* gdp_qn_ = nullptr;      ///< normalized conv outputs, one row per token
+    float* gdp_kn_ = nullptr;
+    float* gdp_vn_ = nullptr;
+    float* gdp_bw_ = nullptr;      ///< sigmoid(beta) per (row, head, update)
+    float* gdp_dec_ = nullptr;     ///< decay per (row, head)
     float* latent_normed_ = nullptr;
     int32_t* sel_ = nullptr;
     int32_t* sel_n_ = nullptr;

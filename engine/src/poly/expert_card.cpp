@@ -5,8 +5,10 @@
 #include "gguf_types.hpp"
 #include "vram_physical.hpp"
 #include "runtime.hpp"
+#include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/poly/kernels.hpp"
+#include "strata/poly/nemochonk_kernels.hpp"
 
 #include <cuda_runtime.h>
 
@@ -34,6 +36,9 @@ ExpertCard::ExpertCard(int device, int n_layer, int n_expert, int n_embd, int n_
     slots_.assign((size_t) n_layer * (size_t) n_expert, nullptr);
     s_gate_.assign((size_t) n_layer, nullptr);
     s_up_.assign((size_t) n_layer, nullptr);
+    p_e0_.assign((size_t) n_layer, 0);
+    p_cnt_.assign((size_t) n_layer, 0);
+    p_at_.assign((size_t) n_layer, nullptr);
     OnDevice on(device_);
     cudaStream_t s = nullptr;
     ck(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "--expert-gpu stream");
@@ -60,6 +65,11 @@ ExpertCard::~ExpertCard() {
         if (p) cudaFree(p);
     for (float* p : s_up_)
         if (p) cudaFree(p);
+    for (int64_t* p : p_at_)
+        if (p) cudaFree(p);
+    for (void* p : {p_xq_up_, p_up_out_, p_xq_down_, p_down_out_, p_bounds_, p_from_})
+        if (p) cudaFree(p);
+    if (prompt_done_ev_) cudaEventDestroy((cudaEvent_t) prompt_done_ev_);
     if (out_) cudaFreeHost(out_);
     if (stream_) cudaStreamDestroy((cudaStream_t) stream_);
     cudaSetDevice(home);
@@ -92,6 +102,138 @@ bool ExpertCard::put(const Layer& L, int il, int e, size_t slot_bytes) {
     return true;
 }
 
+// Called once after fill_expert_card()'s puts: records each layer's contiguous held-expert range and its device
+// byte-offset table from arena_ (multiples of 16; same offsets serve up and down with the down base shifted).
+void ExpertCard::build_prompt_index() {
+    p_e0_.assign((size_t) n_layer_, 0);
+    p_cnt_.assign((size_t) n_layer_, 0);
+    p_at_.assign((size_t) n_layer_, nullptr);
+    OnDevice on(device_);
+    for (int il = 0; il < n_layer_; ++il) {
+        int first = -1, cnt = 0, prev = -2;
+        bool contig = true;
+        for (int e = 0; e < n_expert_; ++e) {
+            const uint8_t* const s = slots_[(size_t) il * (size_t) n_expert_ + (size_t) e];
+            if (!s) continue;
+            if (first < 0)
+                first = e;
+            else if (e != prev + 1)
+                contig = false;
+            prev = e;
+            ++cnt;
+        }
+        if (cnt == 0 || !contig || !arena_) continue;
+        std::vector<int64_t> off((size_t) cnt);
+        for (int j = 0; j < cnt; ++j)
+            off[(size_t) j] = (int64_t) (slots_[(size_t) il * (size_t) n_expert_ + (size_t) (first + j)] - arena_);
+        int64_t* d = nullptr;
+        if (cudaMalloc((void**) &d, (size_t) cnt * sizeof(int64_t)) != cudaSuccess) {
+            (void) cudaGetLastError();
+            continue;
+        }
+        if (cudaMemcpy(d, off.data(), (size_t) cnt * sizeof(int64_t), cudaMemcpyHostToDevice) != cudaSuccess) {
+            (void) cudaGetLastError();
+            cudaFree(d);
+            continue;
+        }
+        p_at_[(size_t) il] = d;
+        p_e0_[(size_t) il] = first;
+        p_cnt_[(size_t) il] = cnt;
+    }
+}
+
+bool ExpertCard::prompt_ensure(int max_rows, int max_tokens, int ein, int eout, int nff) {
+    if (!arena_ || max_rows <= 0 || max_tokens <= 0 || ein <= 0 || eout <= 0 || nff <= 0) return false;
+    if (p_ready_ && max_rows <= (int) p_max_rows_ && max_tokens <= (int) p_max_tokens_ && ein == p_ein_ &&
+        eout == p_eout_ && nff == p_nff_)
+        return true;
+    OnDevice on(device_);
+    if (!prompt_done_ev_) {
+        cudaEvent_t ev = nullptr;
+        if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        prompt_done_ev_ = ev;
+    }
+    const size_t xq_up = (size_t) max_tokens * (size_t) ein * 5 / 4 + 256;
+    const size_t up_out = (size_t) max_rows * (size_t) nff * sizeof(float);
+    const size_t xq_dn = (size_t) max_rows * (size_t) nff * 5 / 4 + 256;
+    const size_t down_out = (size_t) max_rows * (size_t) eout * sizeof(float);
+    const size_t bbytes = (size_t) (n_expert_ + 1) * sizeof(int32_t);
+    const size_t fbytes = (size_t) max_rows * sizeof(int32_t);
+    auto alloc = [&](void*& p, size_t bytes) {
+        if (p) {
+            cudaFree(p);
+            p = nullptr;
+        }
+        if (cudaMalloc(&p, bytes) != cudaSuccess) {
+            (void) cudaGetLastError();
+            p = nullptr;
+            return false;
+        }
+        return true;
+    };
+    bool ok = alloc(p_xq_up_, xq_up);
+    ok = ok && alloc(p_up_out_, up_out);
+    ok = ok && alloc(p_xq_down_, xq_dn);
+    ok = ok && alloc(p_down_out_, down_out);
+    ok = ok && alloc(p_bounds_, bbytes);
+    ok = ok && alloc(p_from_, fbytes);
+    if (!ok) {
+        for (void* p : {p_xq_up_, p_up_out_, p_xq_down_, p_down_out_, p_bounds_, p_from_})
+            if (p) cudaFree(p);
+        p_xq_up_ = p_up_out_ = p_xq_down_ = p_down_out_ = p_bounds_ = p_from_ = nullptr;
+        p_ready_ = false;
+        return false;
+    }
+    p_max_rows_ = (size_t) max_rows;
+    p_max_tokens_ = (size_t) max_tokens;
+    p_ein_ = ein;
+    p_eout_ = eout;
+    p_nff_ = nff;
+    p_ready_ = true;
+    return true;
+}
+
+bool ExpertCard::prompt_start(const Layer& L, int il, int m, int k_e, int R_e, int max_rows_e, const void* xq_up_host,
+                              size_t xq_up_bytes, const int32_t* bounds_host, const int32_t* from_host, void* ready_ev,
+                              float* down_host) {
+    if (!p_ready_ || il < 0 || il >= n_layer_ || !p_at_[(size_t) il] || k_e <= 0 || m <= 0 || R_e <= 0 ||
+        R_e > (int) p_max_rows_ || m > (int) p_max_tokens_ || !xq_up_host || !bounds_host || !from_host || !ready_ev ||
+        !down_host)
+        return false;
+    OnDevice on(device_);
+    cudaStream_t st = (cudaStream_t) stream_;
+    cudaError_t e = cudaStreamWaitEvent(st, (cudaEvent_t) ready_ev, 0);
+    if (e == cudaSuccess) e = cudaMemcpyAsync(p_bounds_, bounds_host, (size_t) (k_e + 1) * sizeof(int32_t),
+                                              cudaMemcpyHostToDevice, st);
+    if (e == cudaSuccess) e = cudaMemcpyAsync(p_from_, from_host, (size_t) R_e * sizeof(int32_t),
+                                              cudaMemcpyHostToDevice, st);
+    if (e == cudaSuccess) e = cudaMemcpyAsync(p_xq_up_, xq_up_host, xq_up_bytes, cudaMemcpyHostToDevice, st);
+    bool ok = e == cudaSuccess;
+    if (ok)
+        ok = kernels::gemm_iq_i8_grouped((int) L.gu_type, (const void*) arena_, 0, n_ff_, p_ein_, p_xq_up_, m,
+                                         (const int32_t*) p_bounds_, k_e, max_rows_e, nullptr, (float*) p_up_out_, n_ff_,
+                                         st, (const int32_t*) p_from_, (const int64_t*) p_at_[(size_t) il]);
+    if (ok) relu2_clamp_rows((const float*) p_up_out_, (float*) p_up_out_, n_ff_, R_e, L.relu_clamp, st);
+    if (ok)
+        kernels::gemm_iq_i8_quantize((const float*) p_up_out_, nullptr, n_ff_, R_e, n_ff_, p_xq_down_, st);
+    if (ok)
+        ok = kernels::gemm_iq_i8_grouped((int) L.d_type, (const void*) ((const uint8_t*) arena_ + L.gu2()), 0, p_eout_,
+                                         n_ff_, p_xq_down_, R_e, (const int32_t*) p_bounds_, k_e, max_rows_e, nullptr,
+                                         (float*) p_down_out_, p_eout_, st, nullptr, (const int64_t*) p_at_[(size_t) il]);
+    if (ok && e == cudaSuccess)
+        e = cudaMemcpyAsync(down_host, p_down_out_, (size_t) R_e * (size_t) p_eout_ * sizeof(float),
+                            cudaMemcpyDeviceToHost, st);
+    if (ok && e == cudaSuccess) e = cudaEventRecord((cudaEvent_t) prompt_done_ev_, st);
+    if (!ok || e != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    return true;
+}
+
 void ExpertCard::scales(int il, const std::vector<float>& gate, const std::vector<float>& up) {
     OnDevice on(device_);
     const auto copy = [&](const std::vector<float>& v, float*& to) {
@@ -116,56 +258,79 @@ void ExpertCard::start(const Layer& L, int il, const float* x, int m, const Job*
         pending_ = 0;
     }
     cudaStream_t st = (cudaStream_t) stream_;
-    const size_t row = (size_t) n_embd_, ff = (size_t) n_ff_;
-    const size_t xq_row = kernels::native_q8_1_bytes(n_embd_), q8_row = kernels::native_q8_1_bytes(n_ff_);
-    ck(cudaMemcpyAsync(xf_, x, (size_t) m * row * sizeof(float), cudaMemcpyHostToDevice, st), "--expert-gpu input");
+    const bool su = L.single_up;
+    const size_t in_row = (size_t) (su ? L.exp_in_width(n_embd_) : n_embd_);
+    const size_t row = (size_t) (su ? L.exp_out_width(n_embd_) : n_embd_), ff = (size_t) n_ff_;
+    const size_t xq_row = kernels::native_q8_1_bytes((int) in_row), q8_row = kernels::native_q8_1_bytes(n_ff_);
+    ck(cudaMemcpyAsync(xf_, x, (size_t) m * in_row * sizeof(float), cudaMemcpyHostToDevice, st), "--expert-gpu input");
     ck(cudaMemsetAsync(acc_, 0, (size_t) m * row * sizeof(float), st), "--expert-gpu input");
-    kernels::native_quantize_q8_1(xf_, xq_, n_embd_, m, st);
+    kernels::native_quantize_q8_1(xf_, xq_, (int) in_row, m, st);
     const int per = kernels::native_mmvq_slots_wide() ? kSlots : 8;
     const int gu_rows = L.mixed() ? n_ff_ : 2 * n_ff_;
     ScaledRows sum{};
     for (int i0 = 0, k; i0 < n; i0 += k) {
         k = std::min({per, n - i0, kSumRows - i0 % kSumRows});
         kernels::MmvqSlots gate_up{}, up{}, down{};
-        for (int j = 0; j < k; ++j) {
-            const Job& c = jobs[i0 + j];
-            gate_up.w[j] = c.slot;
-            gate_up.x[j] = (const uint8_t*) xq_ + (size_t) c.row * xq_row;
-            gate_up.y[j] = g_ + (size_t) j * 2 * ff;
-            up.w[j] = c.slot + L.gu_bytes;
-            up.x[j] = gate_up.x[j];
-            up.y[j] = gate_up.y[j] + ff;
-            down.w[j] = c.slot + L.gu2();
-            down.x[j] = (const uint8_t*) q8_ + (size_t) j * q8_row;
-            down.y[j] = d_ + (size_t) ((i0 + j) % kSumRows) * row;
+        if (su) {
+            for (int j = 0; j < k; ++j) {
+                const Job& c = jobs[i0 + j];
+                up.w[j] = c.slot;
+                up.x[j] = (const uint8_t*) xq_ + (size_t) c.row * xq_row;
+                up.y[j] = g_ + (size_t) j * ff;
+                down.w[j] = c.slot + L.gu2();
+                down.x[j] = (const uint8_t*) q8_ + (size_t) j * q8_row;
+                down.y[j] = d_ + (size_t) ((i0 + j) % kSumRows) * row;
+            }
+            if (!(k > 1 && kernels::native_mmvq_slots((int) L.gu_type, up, k, (int) in_row, (int) ff, st)))
+                for (int j = 0; j < k; ++j)
+                    kernels::native_mmvq((int) L.gu_type, up.w[j], up.x[j], up.y[j], (int) in_row, (int) ff, 1, st);
+            relu2_clamp_rows(g_, h_, n_ff_, k, L.relu_clamp, st);
+            kernels::native_quantize_q8_1(h_, q8_, n_ff_, k, st);
+            if (!(k > 1 && kernels::native_mmvq_slots((int) L.d_type, down, k, n_ff_, (int) row, st)))
+                for (int j = 0; j < k; ++j)
+                    kernels::native_mmvq((int) L.d_type, down.w[j], down.x[j], down.y[j], n_ff_, (int) row, 1, st);
+        } else {
+            for (int j = 0; j < k; ++j) {
+                const Job& c = jobs[i0 + j];
+                gate_up.w[j] = c.slot;
+                gate_up.x[j] = (const uint8_t*) xq_ + (size_t) c.row * xq_row;
+                gate_up.y[j] = g_ + (size_t) j * 2 * ff;
+                up.w[j] = c.slot + L.gu_bytes;
+                up.x[j] = gate_up.x[j];
+                up.y[j] = gate_up.y[j] + ff;
+                down.w[j] = c.slot + L.gu2();
+                down.x[j] = (const uint8_t*) q8_ + (size_t) j * q8_row;
+                down.y[j] = d_ + (size_t) ((i0 + j) % kSumRows) * row;
+            }
+            if (!(k > 1 && kernels::native_mmvq_slots((int) L.gu_type, gate_up, k, n_embd_, gu_rows, st)))
+                for (int j = 0; j < k; ++j)
+                    kernels::native_mmvq((int) L.gu_type, gate_up.w[j], gate_up.x[j], gate_up.y[j], n_embd_, gu_rows, 1, st);
+            if (L.mixed() && !(k > 1 && kernels::native_mmvq_slots((int) L.u_type, up, k, n_embd_, n_ff_, st)))
+                for (int j = 0; j < k; ++j)
+                    kernels::native_mmvq((int) L.u_type, up.w[j], up.x[j], up.y[j], n_embd_, n_ff_, 1, st);
+            ExpertScales es;
+            es.gate = s_gate_[(size_t) il];
+            es.up = s_up_[(size_t) il];
+            for (int j = 0; j < k && (es.gate || es.up); ++j) es.e[j] = jobs[i0 + j].e;
+            const ExpertScales* esp = es.gate || es.up ? &es : nullptr;
+            if (situ_beta > 0) situ_rows(g_, h_, n_ff_, k, situ_beta, situ_lb, st, nullptr, esp);
+            else if (gelu) geglu_rows(g_, h_, n_ff_, k, st, esp);
+            else swiglu_clamp_rows(g_, h_, n_ff_, k, limit, st, esp);
+            kernels::native_quantize_q8_1(h_, q8_, n_ff_, k, st);
+            if (!(k > 1 && kernels::native_mmvq_slots((int) L.d_type, down, k, n_ff_, n_embd_, st)))
+                for (int j = 0; j < k; ++j)
+                    kernels::native_mmvq((int) L.d_type, down.w[j], down.x[j], down.y[j], n_ff_, n_embd_, 1, st);
         }
-        if (!(k > 1 && kernels::native_mmvq_slots((int) L.gu_type, gate_up, k, n_embd_, gu_rows, st)))
-            for (int j = 0; j < k; ++j)
-                kernels::native_mmvq((int) L.gu_type, gate_up.w[j], gate_up.x[j], gate_up.y[j], n_embd_, gu_rows, 1, st);
-        if (L.mixed() && !(k > 1 && kernels::native_mmvq_slots((int) L.u_type, up, k, n_embd_, n_ff_, st)))
-            for (int j = 0; j < k; ++j)
-                kernels::native_mmvq((int) L.u_type, up.w[j], up.x[j], up.y[j], n_embd_, n_ff_, 1, st);
-        ExpertScales es;
-        es.gate = s_gate_[(size_t) il];
-        es.up = s_up_[(size_t) il];
-        for (int j = 0; j < k && (es.gate || es.up); ++j) es.e[j] = jobs[i0 + j].e;
-        const ExpertScales* esp = es.gate || es.up ? &es : nullptr;
-        if (situ_beta > 0) situ_rows(g_, h_, n_ff_, k, situ_beta, situ_lb, st, nullptr, esp);
-        else if (gelu) geglu_rows(g_, h_, n_ff_, k, st, esp);
-        else swiglu_clamp_rows(g_, h_, n_ff_, k, limit, st, esp);
-        kernels::native_quantize_q8_1(h_, q8_, n_ff_, k, st);
-        if (!(k > 1 && kernels::native_mmvq_slots((int) L.d_type, down, k, n_ff_, n_embd_, st)))
-            for (int j = 0; j < k; ++j)
-                kernels::native_mmvq((int) L.d_type, down.w[j], down.x[j], down.y[j], n_ff_, n_embd_, 1, st);
         for (int j = 0; j < k; ++j) {
             const Job& c = jobs[i0 + j];
             const int q = (i0 + j) % kSumRows;
             sum.x[q] = down.y[j];
             sum.acc[q] = acc_ + (size_t) c.row * row;
             sum.w[q] = c.w;
-            if (q == kSumRows - 1 || i0 + j == n - 1) add_scaled(sum, q + 1, n_embd_, st);
+            if (q == kSumRows - 1 || i0 + j == n - 1) add_scaled(sum, q + 1, (int) row, st);
         }
     }
+    pending_cols_ = (int) row;
     if (dst_rows) {
         ck(cudaMemcpyAsync(dst_rows, acc_, (size_t) m * row * sizeof(float), cudaMemcpyDeviceToHost, st),
            "--expert-gpu output");
@@ -190,7 +355,7 @@ void ExpertCard::finish_into(float* rows) {
         OnDevice on(device_);
         ck(cudaStreamSynchronize((cudaStream_t) stream_), "--expert-gpu experts");
     }
-    const size_t count = (size_t) pending_ * (size_t) n_embd_;
+    const size_t count = (size_t) pending_ * (size_t) (pending_cols_ > 0 ? pending_cols_ : n_embd_);
     pending_ = 0;
     for (size_t i = 0; i < count; ++i) rows[i] += out_[i];
 }
@@ -243,6 +408,7 @@ void Engine::fill_expert_card() {
         const Layer& L = layers_[(size_t) il];
         if (L.moe && (!L.h_s_gate.empty() || !L.h_s_up.empty())) ecard_->scales(il, L.h_s_gate, L.h_s_up);
     }
+    ecard_->build_prompt_index();
     std::fprintf(stderr,
                  "strata-poly: --expert-gpu %d: %d of the %zu routed experts the first card does not hold are on it "
                  "(%zu MiB, %d MiB left free)\n",

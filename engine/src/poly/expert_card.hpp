@@ -50,6 +50,25 @@ public:
     int held() const { return held_; }
     size_t used() const { return used_; }
 
+    /// Single-up prompt split: the experts this card holds for layer il, when they are a contiguous range
+    /// [prompt_e0(il), prompt_e0(il)+prompt_count(il)).  prompt_count(il) is 0 when not contiguous or no scratch is
+    /// allocated (prompt_ensure()).
+    int prompt_e0(int il) const { return il >= 0 && il < (int) p_e0_.size() ? p_e0_[(size_t) il] : 0; }
+    int prompt_count(int il) const { return il >= 0 && il < (int) p_cnt_.size() ? p_cnt_[(size_t) il] : 0; }
+    /// The event recorded on this card's stream when a prompt_start() chunk has finished its work and copied its
+    /// down rows to the host buffer (created on this card, waited on by the first card's stream).
+    void* prompt_done_event() const { return prompt_done_ev_; }
+    /// Called once after fill_expert_card()'s puts (fills the per-layer contiguous range and offset tables).
+    void build_prompt_index();
+    /// Allocates this card's prompt scratch for chunks of up to max_tokens tokens / max_rows total expert rows.
+    bool prompt_ensure(int max_rows, int max_tokens, int ein, int eout, int nff);
+    /// Runs one chunk's ecard-held experts on this card's stream: waits ready_ev (recorded on the first card after
+    /// its xq_up copy reached the mapped host buffer), copies xq_up and the metadata, runs up -> relu^2 clamp ->
+    /// quantize -> down, copies down rows [0, R_e) of eout floats to down_host, records prompt_done_event.
+    bool prompt_start(const Layer& L, int il, int m, int k_e, int R_e, int max_rows_e, const void* xq_up_host,
+                      size_t xq_up_bytes, const int32_t* bounds_host, const int32_t* from_host, void* ready_ev,
+                      float* down_host);
+
     /// Starts n jobs of layer il for m rows: x is the rows' expert input (n_embd floats a row, pinned host memory, as
     /// the CPU's experts read it).  The activation is the layer's: SiTU when situ_beta > 0, else GELU when gelu, else
     /// SwiGLU clamped at limit.  When dst_rows is non-null, copies acc_ directly to dst_rows on stream_ and, if bell
@@ -74,6 +93,17 @@ private:
     float *xf_ = nullptr, *g_ = nullptr, *h_ = nullptr, *d_ = nullptr, *acc_ = nullptr, *out_ = nullptr;
     void *xq_ = nullptr, *q8_ = nullptr;
     int pending_ = 0;   ///< the rows of the call under way; 0: none
+    int pending_cols_ = 0;   ///< values a pending row has (n_embd_, or the model's single-up latent width)
+
+    // Single-up prompt scratch on this card and per-layer offset tables (filled once after fill_expert_card()).
+    std::vector<int> p_e0_, p_cnt_;
+    std::vector<int64_t*> p_at_;
+    void *p_xq_up_ = nullptr, *p_up_out_ = nullptr, *p_xq_down_ = nullptr, *p_down_out_ = nullptr;
+    void *p_bounds_ = nullptr, *p_from_ = nullptr;
+    size_t p_max_rows_ = 0, p_max_tokens_ = 0;
+    int p_ein_ = 0, p_eout_ = 0, p_nff_ = 0;
+    bool p_ready_ = false;
+    void* prompt_done_ev_ = nullptr;
 };
 
 }  // namespace strata::poly

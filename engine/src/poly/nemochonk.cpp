@@ -7,6 +7,7 @@
 #include "gguf_types.hpp"
 #include "runtime.hpp"
 
+#include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/quant/types.hpp"
 
@@ -23,18 +24,46 @@ namespace strata::poly {
 
 namespace {
 struct NemoTrace {
+    static constexpr int kDev = 16;
     bool on = false;
-    cudaEvent_t ev[24]{};
+    cudaEvent_t ev[kDev][24]{};
     NemoTrace() {
         const char* v = std::getenv("STRATA_NEMO_TRACE");
         on = v && v[0] == '1';
-        if (on) for (int i = 0; i < 24; ++i) cudaEventCreate(&ev[i]);
     }
-    void mark(int i, void* st) { if (on) cudaEventRecord(ev[i], (cudaStream_t) st); }
+    static int& cur_dev() {
+        static thread_local int cur = 0;
+        return cur;
+    }
+    // Events belong to the device they were created on: in a layer split each stage's engine (and stream) is on a
+    // different card.  Create a set the first time a device records a mark.  The device cursor is per thread so two
+    // stages' trace prints do not read each other's events.
+    int pick_dev() {
+        int d = 0;
+        if (cudaGetDevice(&d) != cudaSuccess || d < 0 || d >= kDev) {
+            (void) cudaGetLastError();
+            d = 0;
+        }
+        if (!ev[d][0]) {
+            for (int i = 0; i < 24; ++i) cudaEventCreate(&ev[d][i]);
+            (void) cudaGetLastError();
+        }
+        cur_dev() = d;
+        return d;
+    }
+    void mark(int i, void* st) {
+        if (!on) return;
+        const int d = pick_dev();
+        cudaEventRecord(ev[d][i], (cudaStream_t) st);
+        (void) cudaGetLastError();
+    }
     float ms(int a, int b) {
         float t = 0.f;
-        if (on) cudaEventElapsedTime(&t, ev[a], ev[b]);
+        if (on) cudaEventElapsedTime(&t, ev[cur_dev()][a], ev[cur_dev()][b]);
         return t;
+    }
+    void wait(int i) {
+        if (on) cudaEventSynchronize(ev[cur_dev()][i]);
     }
 };
 NemoTrace& ntr() { static NemoTrace t; return t; }
@@ -75,12 +104,11 @@ void Nemochonk::load_geometry() {
     if (opt_.kv_format != KvFmt::kAuto && opt_.kv_format != KvFmt::kFp16)
         throw std::runtime_error("NemoChonk supports fp16 KV caches only (use --kv fp16 or leave --kv at its default)");
     if (opt_.batch > 0) throw std::runtime_error("NemoChonk does not support --batch / parallel sequences yet");
-    if (!opt_.layer_split.empty())
-        throw std::runtime_error("NemoChonk does not support --layer-split yet");
     if (!opt_.draft_model.empty() || !opt_.dmtp_dir.empty())
         throw std::runtime_error("NemoChonk MTP / external draft models are not supported yet");
 
     // Normalise the options this implementation runs on.  Unsupported paths stay unreachable.
+    if (opt_.prompt_int8 != 0) kernels::gemm_iq_i8_turing(true);   // Turing sm_75 single-up needs the m8n8k16 i8 MMA
     opt_.kv_format = KvFmt::kFp16;
     opt_.kv_resident = 0;
     opt_.kv_block_cache = 0;
@@ -262,7 +290,7 @@ void Nemochonk::alloc_caches() {
             at += conv;
             B.rec_state = st + at;
             at += rec;
-        } else {
+        } else if (runs(il)) {
             B.k_cache = (uint16_t*) kv_alloc((size_t) head_dim_ * sizeof(uint16_t), 1);
             B.v_cache = (uint16_t*) kv_alloc((size_t) head_dim_ * sizeof(uint16_t), 1);
             B.idx_cache = (uint16_t*) kv_alloc((size_t) idx_dim_ * sizeof(uint16_t), 1);
@@ -299,6 +327,11 @@ void Nemochonk::assign_scratch() {
     gdp_beta_ = fbuf(n * ssm_groups_ * ssm_r_);
     gdp_gate_ = fbuf(n * ssm_inner_);
     gdp_out_ = fbuf(n * ssm_inner_);
+    gdp_qn_ = fbuf(n * q_width_);
+    gdp_kn_ = fbuf(n * q_width_ * ssm_r_);
+    gdp_vn_ = fbuf(n * ssm_inner_ * ssm_r_);
+    gdp_bw_ = fbuf(n * ssm_groups_ * ssm_r_);
+    gdp_dec_ = fbuf(n * ssm_groups_);
     latent_normed_ = fbuf(n * moe_latent_);
 }
 
@@ -306,14 +339,15 @@ void Nemochonk::attention_layer(Block& B, int il, int n) {
     (void) il;
     NemoTrace& T = ntr();
     T.mark(12, st_);
-    lin(B.wq, layer_in_, q_attn_, n);
-    lin(B.wk, layer_in_, k_attn_, n);
-    lin(B.wv, layer_in_, v_attn_, n);
+    const Dev* const qkv_w[3] = {&B.wq, &B.wk, &B.wv};
+    float* const qkv_y[3] = {q_attn_, k_attn_, v_attn_};
+    lin_multi(qkv_w, qkv_y, 3, layer_in_, n);
 
     layer_norm(layer_in_, fp(B.idx_q_norm_w), fp(B.idx_q_norm_b), tmp_x_, n_embd_, n, norm_eps_, st_);
     lin(B.idx_q_b, tmp_x_, idx_q_, n);
-    lin(B.idx_proj, layer_in_, idx_w_, n);
-    lin(B.idx_k, layer_in_, idx_k_, n);
+    const Dev* const idx_w[2] = {&B.idx_proj, &B.idx_k};
+    float* const idx_y[2] = {idx_w_, idx_k_};
+    lin_multi(idx_w, idx_y, 2, layer_in_, n);
     layer_norm(idx_k_, fp(B.idx_k_norm_w), fp(B.idx_k_norm_b), idx_k_normed_, idx_dim_, n, norm_eps_, st_);
     store_f16(k_attn_, B.k_cache, head_dim_, pos_, n, st_);
     store_f16(v_attn_, B.v_cache, head_dim_, pos_, n, st_);
@@ -345,7 +379,7 @@ void Nemochonk::attention_layer(Block& B, int il, int n) {
     lin(B.wo, attn_o_, ao_, n);
     T.mark(16, st_);
     if (T.on) {
-        cudaEventSynchronize(T.ev[16]);
+        T.wait(16);
         std::fprintf(stderr, "NEMOTRACE_ATT il=%d n=%d proj=%.2f sel=%.2f attend=%.2f wo=%.2f\n", il, n,
                      T.ms(12,13), T.ms(13,14), T.ms(14,15), T.ms(15,16));
     }
@@ -354,21 +388,21 @@ void Nemochonk::attention_layer(Block& B, int il, int n) {
 void Nemochonk::gdp_layer_run(Block& B, int n) {
     NemoTrace& T = ntr();
     T.mark(17, st_);
-    lin(B.gwq, layer_in_, gdp_q_, n);
-    lin(B.gwk, layer_in_, gdp_k_, n);
-    lin(B.gwv, layer_in_, gdp_v_, n);
-    lin(B.g_alpha, layer_in_, gdp_alpha_, n);
-    lin(B.g_beta, layer_in_, gdp_beta_, n);
-    lin(B.gw_gate, layer_in_, gdp_gate_, n);
+    const Dev* const gqkv_w[3] = {&B.gwq, &B.gwk, &B.gwv};
+    float* const gqkv_y[3] = {gdp_q_, gdp_k_, gdp_v_};
+    lin_multi(gqkv_w, gqkv_y, 3, layer_in_, n);
+    const Dev* const gab_w[3] = {&B.g_alpha, &B.g_beta, &B.gw_gate};
+    float* const gab_y[3] = {gdp_alpha_, gdp_beta_, gdp_gate_};
+    lin_multi(gab_w, gab_y, 3, layer_in_, n);
     T.mark(18, st_);
     gdp_layer(gdp_q_, gdp_k_, gdp_v_, gdp_alpha_, gdp_beta_, fp(B.g_conv_w), fp(B.g_a), fp(B.g_dt), gdp_gate_,
-              fp(B.g_norm), B.conv_state, B.rec_state, gdp_out_, n, ssm_groups_, ssm_r_, rms_eps_, has_decay_min_,
-              decay_min_, st_);
+              fp(B.g_norm), gdp_qn_, gdp_kn_, gdp_vn_, gdp_bw_, gdp_dec_, B.conv_state, B.rec_state, gdp_out_, n,
+              ssm_groups_, ssm_r_, rms_eps_, has_decay_min_, decay_min_, st_);
     T.mark(19, st_);
     lin(B.gwo, gdp_out_, ao_, n);
     T.mark(20, st_);
     if (T.on) {
-        cudaEventSynchronize(T.ev[20]);
+        T.wait(20);
         std::fprintf(stderr, "NEMOTRACE_GDP n=%d proj=%.2f gdp=%.2f wo=%.2f\n", n,
                      T.ms(17,18), T.ms(18,19), T.ms(19,20));
     }
@@ -385,6 +419,14 @@ void Nemochonk::layer_head(Layer& L, int il, int n) {
         hc_static_read(r_, fp(B.hc_moe_read), cur_, fp(B.pre_exp_norm), routed_x_, n_embd_, n, hyper_, rms_eps_, st_);
     T.mark(1, st_);
 
+    // The MoE router only reads the routed shortcut above; issue it before the attention/GDP work so its host
+    // copy is ready while the card computes the dense part of this pack (single-up prompt routing overlaps).
+    if (B.is_moe) {
+        lin(B.latent_down, routed_x_, xn_, n);
+        kernels::native_quantize_q8_1(xn_, xq_, moe_latent_ * n, 1, st_);
+        moe_router(L, n);
+    }
+
     hc_static_read(r_, fp(B.hc_attn_read), cur_, fp(L.attn_norm), layer_in_, n_embd_, n, hyper_, rms_eps_, st_);
     T.mark(2, st_);
     if (CL.attention)
@@ -397,13 +439,9 @@ void Nemochonk::layer_head(Layer& L, int il, int n) {
 
     if (B.has_ffn) {
         hc_static_read(r_, fp(B.hc_ffn_read), cur_, fp(L.ffn_norm), shared_x_, n_embd_, n, hyper_, rms_eps_, st_);
+        dbg("ffn_in", il, shared_x_, n_embd_);
         T.mark(5, st_);
-        if (B.is_moe) {
-            lin(B.latent_down, routed_x_, xn_, n);
-            kernels::native_quantize_q8_1(xn_, xq_, moe_latent_ * n, 1, st_);
-            dbg("ffn_in", il, shared_x_, n_embd_);
-            moe_router(L, n);
-        } else {
+        if (!B.is_moe) {
             lin(B.ffn_up, shared_x_, g_, n);
             relu2_clamp_rows(g_, h_, n_ff_, n, config_.relu_clamp, st_);
             lin(B.ffn_down, h_, fo_, n);
@@ -414,7 +452,7 @@ void Nemochonk::layer_head(Layer& L, int il, int n) {
         T.mark(6, st_);
     }
     if (T.on) {
-        cudaEventSynchronize(T.ev[6]);
+        T.wait(6);
         std::fprintf(stderr, "NEMOTRACE il=%d n=%d attn=%d moe=%d head_ms: moe_rd=%.2f attn_rd=%.2f core=%.2f attn_wr=%.2f ffn_rd=%.2f ffn=%.2f\n",
                      il, n, (int) CL.attention, (int) CL.n_ff_exp, T.ms(0,1), T.ms(1,2), T.ms(2,3), T.ms(3,4), T.ms(4,5), T.ms(5,6));
     }
@@ -442,9 +480,9 @@ void Nemochonk::layer_tail(Layer& L, int il, int n) {
     hc_static_write(fo_, fp(B.hc_ffn_write), fp(B.hc_ffn_mix), r_, n_embd_, n, hyper_, st_);
     T.mark(11, st_);
     if (T.on) {
-        cudaEventSynchronize(T.ev[11]);
-        std::fprintf(stderr, "NEMOTRACE il=%d n=%d tail_ms: rms=%.2f up=%.2f axpy=%.2f hc=%.2f\n",
-                     il, n, T.ms(7,8), T.ms(8,9), T.ms(9,10), T.ms(10,11));
+        T.wait(11);
+        std::fprintf(stderr, "NEMOTRACE il=%d n=%d tail_ms: moe_between=%.2f rms=%.2f up=%.2f axpy=%.2f hc=%.2f\n",
+                     il, n, T.ms(6,7), T.ms(7,8), T.ms(8,9), T.ms(9,10), T.ms(10,11));
     }
 }
 
@@ -492,7 +530,10 @@ void Nemochonk::save_layer(int il, int64_t, uint8_t* dst) {
 
 size_t Nemochonk::card_row_bytes() const {
     const size_t per_layer = 2u * (size_t) head_dim_ * sizeof(uint16_t) + (size_t) idx_dim_ * sizeof(uint16_t);
-    return (size_t) config_.n_attention * per_layer;
+    size_t layers = 0;
+    for (const Block& B : blocks_)
+        if (B.k_cache) ++layers;
+    return layers * per_layer;
 }
 
 void Nemochonk::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
@@ -503,8 +544,8 @@ void Nemochonk::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
     const size_t vb = kb;
     const size_t ib = (size_t) n * idx_dim_ * sizeof(uint16_t);
     for (int il = 0; il < config_.n_layer; ++il) {
-        if (!config_.layers[(size_t) il].attention) continue;
         const Block& B = blocks_[(size_t) il];
+        if (!B.k_cache) continue;
         if (n > 0) {
             ck(cudaMemcpy(dst, B.k_cache + (size_t) first * head_dim_, kb, cudaMemcpyDeviceToHost), "save rows");
             dst += kb;
@@ -529,8 +570,8 @@ void Nemochonk::load_card_rows(const uint8_t* src, int64_t from, int64_t count, 
     const size_t skip_k = (size_t) (first - from) * head_dim_ * sizeof(uint16_t);
     const size_t skip_i = (size_t) (first - from) * idx_dim_ * sizeof(uint16_t);
     for (int il = 0; il < config_.n_layer; ++il) {
-        if (!config_.layers[(size_t) il].attention) continue;
         const Block& B = blocks_[(size_t) il];
+        if (!B.k_cache) continue;
         if (n > 0) {
             ck(cudaMemcpy(B.k_cache + (size_t) first * head_dim_, src + skip_k, kb, cudaMemcpyHostToDevice), "load rows");
             src += (size_t) count * head_dim_ * sizeof(uint16_t);

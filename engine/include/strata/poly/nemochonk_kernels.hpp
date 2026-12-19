@@ -25,8 +25,9 @@ void hc_static_write(const float* update, const float* write_w, const float* mix
 /// rows of h*v values (head-major), gated and RMS-normed with ssm_norm.  d must be 128 and v 64.
 void gdp_layer(const float* q_proj, const float* k_proj, const float* v_proj, const float* alpha,
                const float* beta, const float* conv_w, const float* a, const float* dt_b, const float* gate_proj,
-               const float* ssm_norm, float* conv_state, float* rec_state, float* out, int rows, int heads,
-               int updates, float rms_eps, bool has_decay_min, float decay_min, void* stream);
+               const float* ssm_norm, float* qn, float* kn, float* vn, float* beta_sig, float* decay,
+               float* conv_state, float* rec_state, float* out, int rows, int heads, int updates, float rms_eps,
+               bool has_decay_min, float decay_min, void* stream);
 
 /// Causal DSA attention: q [rows][n_head*dim] fp32, k_cache/v_cache fp16 [context][dim] (one KV head),
 /// sel/sel_n optional top-k key lists per query (sel_n[t] == 0: all keys 0..pos+t); out [rows][n_head*dim].
@@ -45,6 +46,22 @@ void nemochonk_idx_select_rows(const float* q_rows, const float* w_rows, const u
                                int32_t* sel_rows, int32_t* sel_n, int rows, int64_t base_pos, int top_k, int dim,
                                int heads, float wscale, int sel_stride, int score_stride, void* stream);
 
+/// Copy floats from mapped pinned host memory to device memory from a kernel (no H2D copy engine: the weight upload
+/// DMA holds that engine in FIFO order behind a whole layer's weights).
+void nemochonk_copy_host_to_dev(float* dst_dev, const float* src_mapped, int64_t floats, void* stream);
+/// Copy int32 words from device memory to mapped pinned host memory from a kernel (no D2H copy engine).
+void nemochonk_copy_dev_to_host(int32_t* dst_mapped, const int32_t* src_dev, int64_t ints, void* stream);
+/// Copy router scores and expert inputs straight to mapped pinned host memory from a kernel (no copy engine: the
+/// weight upload DMA would hold a device-to-host copy behind it).
+void nemochonk_copy_router(float* h_rl_dev, const float* rl, float* h_x_dev, const float* xn, int rl_count, int x_count,
+                           void* stream);
+/// Copy the single-up prompt metadata from mapped pinned host arrays to device arrays (avoids the copy engine,
+/// which is busy with the weight upload): bounds [n_bounds] ints, and from/tok_use ints and tok_w floats [rr].
+void nemochonk_copy_meta(int32_t* d_bounds, int32_t* d_from, int32_t* d_tok_use, float* d_tok_w,
+                         const int32_t* h_bounds, const int32_t* h_from, const int32_t* h_tok_use,
+                         const float* h_tok_w, int n_bounds, int rr, void* stream);
+/// Write two int32 values to device memory from a kernel (no H2D copy engine): dst[0] = a, dst[1] = b.
+void nemochonk_set_i32_pair(int32_t* dst, int32_t a, int32_t b, void* stream);
 /// out[t*width + c] += sum_k tok_w[t*used + k] * down[tok_use[t*used + k] * width + c]
 /// (single-up prompt experts: weighted sum of an expert's down projection per token).
 void nemochonk_moe_sum_add(const float* down, const int32_t* tok_use, const float* tok_w, float* out, int tokens,

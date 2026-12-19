@@ -588,7 +588,8 @@ void DenseTc::note(int ggml_type, int n_in, int n_out) noexcept {
     if (ggml_type == kTypeQ8_0_Id || ggml_type == kTypeQ8Planes_Id) {
         if (!prefill_q8::q8_tc_enabled() || (n_in % 32) != 0) return;
         note_q8_in_ = std::max(note_q8_in_, n_in);
-        note_q8_sc_ = std::max(note_q8_sc_, prefill_q8::scale_plane_bytes(n_out, n_in));
+        note_q8_sc_ = std::max(note_q8_sc_,
+                              std::min(prefill_q8::scale_plane_bytes(n_out, n_in), q8_sc_cap_));
         return;
     }
     if (!supported(ggml_type, n_in, n_out, 1 << 20)) return;   // what the BF16 path takes of a large batch
@@ -729,6 +730,22 @@ bool DenseTc::mul(void* blas, int ggml_type, const void* w, int n_in, int n_out,
     if (!ensure_x(need_x, stream)) return false;
     launch_f32_to_bf16(x, x_bf16_, static_cast<size_t>(n) * static_cast<size_t>(n_in), stream);
     return mul_prepared(blas, ggml_type, w, 1.0f, n_in, n_out, y, n, stream);
+}
+
+bool DenseTc::mul_q8_0_multi(const void* const* ws, float* const* ys, const int* n_outs, int n_seg, int n_in,
+                             const float* x, int n, void* stream) {
+    if (!sm80_ || !enabled() || !prefill_q8::q8_tc_enabled()) return false;
+    if (!ws || !ys || !n_outs || !x || n < 32 || n_in < 64 || (n_in % 32) != 0 || n_seg < 1 ||
+        n_seg > prefill_q8::kMaxSegments)
+        return false;
+    for (int i = 0; i < n_seg; ++i)
+        if (!ws[i] || !ys[i] || n_outs[i] < 1) return false;
+    const size_t need_act = prefill_q8::act_bytes(n, n_in);
+    if (!ensure_q8_act(need_act, stream)) return false;
+    prefill_q8::quantize_f32(x, n, n_in, n_in, q8_act_, stream);
+    prefill_q8::Q80Segment seg[prefill_q8::kMaxSegments];
+    for (int i = 0; i < n_seg; ++i) seg[i] = {ws[i], n_outs[i], ys[i], n_outs[i], 1.0f};
+    return prefill_q8::gemm_q8_0_segmented(seg, n_seg, n_in, q8_act_, n, prefill_q8::Epilogue::Store, stream);
 }
 
 bool DenseTc::mul_pair(void* blas,

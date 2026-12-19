@@ -54,6 +54,9 @@ public:
     /// True when this device (SM80+ CUDA) and matrix geometry/type are eligible for DenseTc.
     bool supported(int ggml_type, int n_in, int n_out, int n) const noexcept;
 
+    /// True when the device this DenseTc was constructed on has the SM80+ tensor-core paths.
+    bool card_supported() const noexcept { return sm80_; }
+
     /// Computes y[n, n_out] = x[n, n_in] * W[n_out, n_in]^T (alpha = 1.0f; caller applies Dev::scale).
     /// Returns false without modifying `y` if unsupported or VRAM headroom is insufficient.
     bool mul(void* blas, int ggml_type, const void* w, int n_in, int n_out,
@@ -70,6 +73,11 @@ public:
     bool mul_q8_planes_multi(const void* const* ws, const float* scales, const int* n_outs, float* const* ys,
                              int n_seg, int n_in, const float* x, int n, void* stream);
 
+    /// Fused 1..3 raw Q8_0 matrices sharing one quantized activation plane (e.g. a recurrent layer's q/k/v or
+    /// alpha/beta/gate projections, or an attention layer's q/k/v), one launch and one quantization.
+    bool mul_q8_0_multi(const void* const* ws, float* const* ys, const int* n_outs, int n_seg, int n_in,
+                        const float* x, int n, void* stream);
+
     /// A dense matrix of the model (at upload): reserve() sizes the scratch from the ones DenseTc may take.
     void note(int ggml_type, int n_in, int n_out) noexcept;
 
@@ -79,6 +87,9 @@ public:
     /// DenseTc would take on the slower kernels (Q8_0 planes on their decode kernel, ~9x slower at 1,024 rows).
     /// Nothing unless the constructor's keep_scratch; all or nothing.
     void reserve(int max_rows) noexcept;
+    /// Cap the per-matrix Q8_0 scale-plane bytes reserve() sizes for (models whose output head is much wider
+    /// than any prompt matrix DenseTc runs, e.g. NemoChonk's 262k-vocab Q8_0 head).
+    void cap_q8_scale(size_t bytes) noexcept { q8_sc_cap_ = bytes; }
 
     /// True when any prefill scratch buffer is allocated that release() would free (not reserve()'s).
     bool has_scratch() const noexcept {
@@ -103,6 +114,7 @@ private:
     size_t note_bf16_w_ = 0;    // ... and the largest one's BF16 weights
     int note_q8_in_ = 0;        // the widest Q8_0 matrix noted (its activation rows)
     size_t note_q8_sc_ = 0;     // ... and its largest transposed scale plane
+    size_t q8_sc_cap_ = size_t(-1);
     size_t w_cap_bytes_ = size_t(16) << 20;
     uint16_t* x_bf16_ = nullptr;
     size_t x_bytes_ = 0;
