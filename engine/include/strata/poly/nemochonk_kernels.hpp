@@ -36,7 +36,8 @@ void gdp_layer(const float* q_proj, const float* k_proj, const float* v_proj, co
 /// each query token's keys are split across blocks, partial online-softmax states are merged into out.
 void nemochonk_attend(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, const int32_t* sel,
                       const int32_t* sel_n, int sel_stride, int64_t pos, int rows, float* out, int dim, int n_head,
-                      float scale, void* stream, float* split_scratch = nullptr, size_t split_floats = 0);
+                      float scale, void* stream, float* split_scratch = nullptr, size_t split_floats = 0,
+                      bool sel_active = true);
 
 /// One query row of the lightning indexer: score all causal keys 0..pos_row, select the top_k highest into sel_row,
 /// and write top_k to *n_out.  q_row [heads*dim], w_row [heads] (raw projection, scaled here by wscale = 1/sqrt(dim*heads)).

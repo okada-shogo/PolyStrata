@@ -1124,6 +1124,9 @@ protected:
     /// time only counts.  With two layouts (scratch_layouts()) it is called again at each change of layout, and must
     /// do nothing but give the buffers their places.
     virtual void assign_scratch() = 0;
+    /// A contiguous device workspace the architecture's own scratch holds free while the routed experts of a layer
+    /// run (single-up prompt experts borrow it for their activation buffers).  Null when there is none.
+    virtual float* prompt_moe_workspace(size_t* floats) { if (floats) *floats = 0; return nullptr; }
     /// Whether assign_scratch() may be called again with other buf_rows_, so that the scratch has a layout for a
     /// few tokens and one for a prompt's batch (use_scratch()).
     virtual bool scratch_layouts() const { return false; }
@@ -3118,14 +3121,19 @@ private:
         void* chunk_ev[2] = {};   ///< pinned upload ping-pong buffers' DMA-done events
         std::thread loader;
     };
-    SuSlot su_slots_[2];
+    SuSlot su_slots_[3];
+    int su_nslots_ = 2;
+    bool su_ws_borrowed_ = false;
+    float* dev_res_ = nullptr;      ///< persistent prompt residual rows (kept across prompt requests, freed on decode)
+    size_t dev_res_bytes_ = 0;
+    int su_decode_seen_ = 0;   ///< small calls since the last prompt read (release_su_for_decode is deferred)
+    bool su_small_counted_ = false;   ///< this call has already counted toward su_decode_seen_
     void* su_copy_stream_ = nullptr;
     bool su_buffers_ready_ = false;
     bool single_up_prompt_gpu(Layer& L, int il, int n);
     bool su_ensure_buffers();
     int su_slot_for(int il) const;
     int su_arena_prefix(const Layer& L) const;
-    void su_ecard_range(int il, int& e0, int& count) const;
     void su_prefetch_scan(int il);
     void release_su_for_decode();
     void su_layer_done(int il);
@@ -3153,8 +3161,8 @@ private:
     int su_meta_next_ = 0;
     bool su_full_slots_ = false;
     size_t su_meta_cap_ = 0;
-    void* su_stage_[2] = {};
-    void* su_stage_ev_[2] = {};
+    void* su_stage_[3] = {};
+    void* su_stage_ev_[3] = {};
     size_t su_stage_cap_ = 0;
     // Second-card (--expert-gpu) single-up prompt split: mapped host staging between the cards and the first card's
     // ready event for the second card's stream.
@@ -3166,14 +3174,23 @@ private:
     void* su_ecard_down_hdev_ = nullptr;
     size_t su_ecard_down_floats_ = 0;
     void* su_ecard_ready_ev_ = nullptr;
-    // Single-up prompt uploads: the uploaded expert ranges of the mapped model file are registered with
-    // cudaHostRegister once (the mapping is writable private), so the loader thread issues direct H2D DMA from
-    // the page cache without memcpy into staged pinned buffers and without holding a CPU core or RAM bandwidth.
+    // Single-up prompt uploads: when STRATA_SU_PIN_UPLOAD=1, the experts the second card does not hold are copied
+    // once at load into anonymous pinned host buffers, packed in upload order (ascending expert id, ecard experts
+    // omitted).  Prompt uploads DMA one contiguous block per matrix from there, and the CPU decode path reads its
+    // host experts from the same buffers, so no expert weight ever faults in from disk during a request.  (Mapping
+    // the model file writable and cudaHostRegister()ing it would COW the range into anonymous memory: on Linux the
+    // driver forces a private copy of every page, doubling the model's RAM footprint.)
+    struct SuHostMirror {
+        uint8_t* gate = nullptr;   ///< uploaded experts' up matrices (same pointer as gate: single-up gate+up)
+        uint8_t* down = nullptr;
+        int count = 0;             ///< uploaded experts, n_expert - ecard-held count
+        std::vector<int32_t> idx;  ///< expert id -> compact index in gate/down, -1 when the second card holds it
+    };
+    std::vector<SuHostMirror> su_host_;
     int su_armed_il_ = -1;   ///< layer of the active prompt read whose single-up slots are prefetched (tail packs reuse them)
     bool su_pin_done_ = false;
-    std::vector<std::pair<void*, size_t>> su_pin_ranges_;
-    size_t su_pinned_bytes_ = 0;
-    bool su_pin_range_covers(const void* p, size_t bytes) const;
+    bool su_host_weights(int il, int e, const Layer& L, const uint8_t*& gate, const uint8_t*& up,
+                         const uint8_t*& down) const;
     void su_register_upload_ranges();
 #endif
     void activate_cold_pool(size_t slots, size_t alloc_bytes,

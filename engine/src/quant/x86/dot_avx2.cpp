@@ -557,6 +557,94 @@ void rows_by_four(int n, int rows, float* s, const void* w, const void* const* a
     }
 }
 
+// dot_iq2_s_q8_K four weight rows against one activation row (x4), each output the bits of the one-row kernel.  The
+// activation row is loaded once a block and shared by the four rows; each row decodes its own grid entries, signs
+// and scales exactly as dot_iq2_s_q8_K does, in the same order.
+static void dot_iq2_s_q8_K_x4_avx2_m0(int n, float out[4], const void* STRATA_RESTRICT w_base, size_t row_bytes,
+                                      const void* STRATA_RESTRICT vy) {
+    assert(n % QK_K == 0);
+    static const uint8_t k_mask1[32] = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+                                        0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03};
+    static const uint8_t k_mask2[32] = {0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80,
+                                        0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80};
+    const int nb = n / QK_K;
+    const uint8_t* wb = (const uint8_t*) w_base;
+    const block_iq2_s* rows[4] = {
+        (const block_iq2_s*) (wb + 0 * row_bytes),
+        (const block_iq2_s*) (wb + 1 * row_bytes),
+        (const block_iq2_s*) (wb + 2 * row_bytes),
+        (const block_iq2_s*) (wb + 3 * row_bytes),
+    };
+    const block_q8_K* STRATA_RESTRICT y = (const block_q8_K*) vy;
+    const __m128i m4 = _mm_set1_epi8(0xf);
+    const __m128i m1 = _mm_set1_epi8(1);
+    const __m256i mask1 = _mm256_loadu_si256((const __m256i*) k_mask1);
+    const __m256i mask2 = _mm256_loadu_si256((const __m256i*) k_mask2);
+    __m256 accum[4] = {_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps()};
+    for (int i = 0; i < nb; ++i) {
+        if (i + 2 < nb) {
+            for (int r = 0; r < 4; ++r) _mm_prefetch((const char*) &rows[r][i + 2], _MM_HINT_T0);
+            _mm_prefetch((const char*) &y[i + 2], _MM_HINT_T0);
+        }
+        const float yd = y[i].d;
+        const __m256i q8v[8] = {
+            _mm256_loadu_si256((const __m256i*) (y[i].qs +   0)), _mm256_loadu_si256((const __m256i*) (y[i].qs +  32)),
+            _mm256_loadu_si256((const __m256i*) (y[i].qs +  64)), _mm256_loadu_si256((const __m256i*) (y[i].qs +  96)),
+            _mm256_loadu_si256((const __m256i*) (y[i].qs + 128)), _mm256_loadu_si256((const __m256i*) (y[i].qs + 160)),
+            _mm256_loadu_si256((const __m256i*) (y[i].qs + 192)), _mm256_loadu_si256((const __m256i*) (y[i].qs + 224)),
+        };
+#pragma GCC unroll 4
+        for (int r = 0; r < 4; ++r) {
+            const block_iq2_s& bx = rows[r][i];
+            const float d = h2f(bx.d) * yd;
+            const uint8_t* STRATA_RESTRICT qs = bx.qs;
+            const uint8_t* STRATA_RESTRICT qh = bx.qh;
+            const uint16_t* STRATA_RESTRICT signs = (const uint16_t*) (bx.qs + QK_K / 8);
+            uint64_t aux64;
+            std::memcpy(&aux64, bx.scales, 8);
+            const __m128i scales8 =
+                _mm_add_epi8(_mm_slli_epi16(_mm_and_si128(_mm_set_epi64x(aux64 >> 4, aux64), m4), 1), m1);
+            const __m256i scales16 = _mm256_cvtepi8_epi16(scales8);
+            __m256i sumi1 = _mm256_setzero_si256();
+            __m256i sumi2 = _mm256_setzero_si256();
+            for (int ib32 = 0; ib32 < QK_K / 32; ib32 += 2) {
+                const __m256i q2_1 = _mm256_set_epi64x(iq2s_grid[qs[3] | ((qh[ib32 + 0] << 2) & 0x300)],
+                                                       iq2s_grid[qs[2] | ((qh[ib32 + 0] << 4) & 0x300)],
+                                                       iq2s_grid[qs[1] | ((qh[ib32 + 0] << 6) & 0x300)],
+                                                       iq2s_grid[qs[0] | ((qh[ib32 + 0] << 8) & 0x300)]);
+                const __m256i q2_2 = _mm256_set_epi64x(iq2s_grid[qs[7] | ((qh[ib32 + 1] << 2) & 0x300)],
+                                                       iq2s_grid[qs[6] | ((qh[ib32 + 1] << 4) & 0x300)],
+                                                       iq2s_grid[qs[5] | ((qh[ib32 + 1] << 6) & 0x300)],
+                                                       iq2s_grid[qs[4] | ((qh[ib32 + 1] << 8) & 0x300)]);
+                qs += 8;
+                __m256i aux256 = _mm256_set1_epi32(signs[0] | ((uint32_t) signs[1] << 16));
+                aux256 = _mm256_and_si256(_mm256_shuffle_epi8(aux256, mask1), mask2);
+                const __m256i s2_1 = _mm256_cmpeq_epi8(aux256, mask2);
+                const __m256i q8s_1 = _mm256_sub_epi8(_mm256_xor_si256(s2_1, q8v[ib32]), s2_1);
+                aux256 = _mm256_set1_epi32(signs[2] | ((uint32_t) signs[3] << 16));
+                aux256 = _mm256_and_si256(_mm256_shuffle_epi8(aux256, mask1), mask2);
+                const __m256i s2_2 = _mm256_cmpeq_epi8(aux256, mask2);
+                const __m256i q8s_2 = _mm256_sub_epi8(_mm256_xor_si256(s2_2, q8v[ib32 + 1]), s2_2);
+                signs += 4;
+                const __m256i dot1 = _mm256_maddubs_epi16(q2_1, q8s_1);
+                const __m256i dot2 = _mm256_maddubs_epi16(q2_2, q8s_2);
+                const __m256i p1 = _mm256_madd_epi16(dot1, _mm256_shuffle_epi8(scales16, get_scale_shuffle_k4(ib32 + 0)));
+                const __m256i p2 = _mm256_madd_epi16(dot2, _mm256_shuffle_epi8(scales16, get_scale_shuffle_k4(ib32 + 1)));
+                sumi1 = _mm256_add_epi32(sumi1, p1);
+                sumi2 = _mm256_add_epi32(sumi2, p2);
+            }
+            accum[r] = _mm256_fmadd_ps(_mm256_set1_ps(d),
+                                       _mm256_cvtepi32_ps(_mm256_add_epi32(sumi1, sumi2)), accum[r]);
+        }
+    }
+    for (int r = 0; r < 4; ++r) out[r] = 0.125f * hsum_float_8(accum[r]);
+}
+
+void dot_iq2_s_q8_K_x4_avx2(int n, float out[4], const void* STRATA_RESTRICT w_base, size_t row_bytes,
+                             const void* STRATA_RESTRICT vy) {
+    dot_iq2_s_q8_K_x4_avx2_m0(n, out, w_base, row_bytes, vy);
+}
+
 // ---- Bit-exact optimized AVX2 cold-expert dots (0 EVEX/ZMM instructions, 0 ULP diff vs x86_dots.inc) ----
 
 void dot_q8_0_q8_0_opt(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
@@ -1365,6 +1453,7 @@ const DotKernel kTable[] = {
     {generic::dot_q2_0_q8_0_generic, Type::Q2_0, Type::Q8_0, Arith::Avx2, Isa::Scalar, "avx2_q2_0_generic"},
 };
 const DotX4Kernel kX4Table[] = {
+    {avx2::dot_iq2_s_q8_K_x4_avx2, Type::IQ2_S, Type::Q8_K, Arith::Avx2, Isa::Avx2, "avx2_iq2_s_q8_K_x4"},
     ENTRY_X4(Q8_0, Q8_0, q8_0_q8_0),
     ENTRY_X4(Q4_K, Q8_K, q4_K_q8_K),
     ENTRY_X4(IQ4_XS, Q8_K, iq4_xs_q8_K),

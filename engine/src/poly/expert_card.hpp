@@ -50,11 +50,14 @@ public:
     int held() const { return held_; }
     size_t used() const { return used_; }
 
-    /// Single-up prompt split: the experts this card holds for layer il, when they are a contiguous range
-    /// [prompt_e0(il), prompt_e0(il)+prompt_count(il)).  prompt_count(il) is 0 when not contiguous or no scratch is
-    /// allocated (prompt_ensure()).
+    /// Single-up prompt split: the experts this card holds for layer il, ascending, as the offset table built by
+    /// build_prompt_index().  prompt_count(il) counts them (0 when none or no scratch is allocated).
     int prompt_e0(int il) const { return il >= 0 && il < (int) p_e0_.size() ? p_e0_[(size_t) il] : 0; }
     int prompt_count(int il) const { return il >= 0 && il < (int) p_cnt_.size() ? p_cnt_[(size_t) il] : 0; }
+    const std::vector<int>& prompt_ids(int il) const {
+        static const std::vector<int> none;
+        return il >= 0 && il < (int) p_ids_.size() ? p_ids_[(size_t) il] : none;
+    }
     /// The event recorded on this card's stream when a prompt_start() chunk has finished its work and copied its
     /// down rows to the host buffer (created on this card, waited on by the first card's stream).
     void* prompt_done_event() const { return prompt_done_ev_; }
@@ -99,6 +102,7 @@ private:
 
     // Single-up prompt scratch on this card and per-layer offset tables (filled once after fill_expert_card()).
     std::vector<int> p_e0_, p_cnt_;
+    std::vector<std::vector<int>> p_ids_;
     std::vector<int64_t*> p_at_;
     void *p_xq_up_ = nullptr, *p_up_out_ = nullptr, *p_xq_down_ = nullptr, *p_down_out_ = nullptr;
     void *p_bounds_ = nullptr, *p_from_ = nullptr, *p_tok_use_ = nullptr, *p_tok_w_ = nullptr;

@@ -19,6 +19,7 @@
 #include <string>
 
 #include <cuda_runtime.h>
+#include "prefill_q8_gemm.hpp"
 
 namespace strata::poly {
 
@@ -157,6 +158,70 @@ void Nemochonk::load_geometry() {
     decay_min_ = cfg.ssm_decay_min;
     norm_eps_ = cfg.norm_eps;
     sel_stride_ = idx_top_k_;
+}
+
+void Nemochonk::prepare_lm_head() {
+#if !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    if (!prefill_q8::q8_planes_enabled()) return;
+    auto ok_mat = [](const Dev& d) {
+        return d.p != nullptr && d.type == 8u /* Q8_0 */ && d.n_in >= 256 && (d.n_in % 256) == 0 && d.n_out >= 32 &&
+               (d.n_out % 32) == 0;
+    };
+    std::vector<Dev*> targets;
+    for (int il = 0; il < (int) blocks_.size(); ++il) {
+        Block& B = blocks_[(size_t) il];
+        Layer& L = layers_[(size_t) il];
+        if (B.attention) {
+            for (Dev* d : {&B.wq, &B.wk, &B.wv, &B.wo, &B.idx_q_b, &B.idx_k})
+                if (ok_mat(*d)) targets.push_back(d);
+        } else {
+            for (Dev* d : {&B.gwq, &B.gwk, &B.gwv, &B.gwo, &B.gw_gate})
+                if (ok_mat(*d)) targets.push_back(d);
+        }
+        if (B.has_ffn) {
+            if (!B.is_moe) {
+                for (Dev* d : {&B.ffn_up, &B.ffn_down})
+                    if (ok_mat(*d)) targets.push_back(d);
+            } else {
+                for (Dev* d : {&L.sh_up, &L.sh_down, &B.latent_down, &B.latent_up})
+                    if (ok_mat(*d)) targets.push_back(d);
+            }
+        }
+    }
+    if (ok_mat(output_)) targets.push_back(&output_);
+    if (targets.empty()) return;
+
+    size_t max_bytes = 0;
+    size_t total_bytes = 0;
+    for (const Dev* d : targets) {
+        const size_t b = prefill_q8::q8_planes_bytes(d->n_out, d->n_in);
+        max_bytes = std::max(max_bytes, b);
+        total_bytes += b;
+    }
+    sync_st("q8_planes repack prep");
+    void* tmp = nullptr;
+    if (cudaMalloc(&tmp, max_bytes) != cudaSuccess) {
+        (void) cudaGetLastError();
+        std::fprintf(stderr, "strata-poly: nemochonk: q8_planes repack skipped (no %.1f MiB temp scratch)\n",
+                     (double) max_bytes / 1048576.0);
+        return;
+    }
+    size_t repacked = 0;
+    for (Dev* d : targets) {
+        if (prefill_q8::repack_q8_0_to_planes_inplace(d->p, d->n_out, d->n_in, tmp, max_bytes, st_)) {
+            d->type = prefill_q8::kTypeQ8Planes;
+            ++repacked;
+        }
+    }
+    sync_st("q8_planes repack done");
+    cudaFree(tmp);
+    prefill_q8::warm_mmvq();
+    if (repacked > 0)
+        std::fprintf(stderr,
+                     "strata-poly: nemochonk: repacked %zu Q8_0 dense tensors -> q8_planes in-place (%.1f MiB weights, "
+                     "0 MiB extra VRAM)\n",
+                     repacked, (double) total_bytes / 1048576.0);
+#endif
 }
 
 void Nemochonk::load_layer(int il) {
@@ -300,7 +365,7 @@ void Nemochonk::alloc_caches() {
     if (!sel_) sel_ = (int32_t*) dmalloc((size_t) std::max(1, rows_) * (size_t) sel_stride_ * sizeof(int32_t), "scratch");
     if (!sel_n_) sel_n_ = (int32_t*) dmalloc((size_t) std::max(1, rows_) * sizeof(int32_t), "scratch");
     if (!idx_score_) {
-        idx_ws_cap_ = std::max<size_t>(size_t(4) << 20, (size_t) std::max(1, opt_.max_context));
+        idx_ws_cap_ = std::max<size_t>(size_t(1) << 20, (size_t) std::max(1, opt_.max_context));
         idx_score_ = (float*) dmalloc(idx_ws_cap_ * sizeof(float), "indexer scores");
     }
     if (!attn_split_) attn_split_ = (float*) dmalloc((size_t) 64 * 16 * 258 * sizeof(float), "attention splits");
@@ -309,7 +374,6 @@ void Nemochonk::alloc_caches() {
 void Nemochonk::assign_scratch() {
     const size_t n = (size_t) rows_;
     shared_x_ = fbuf(n * n_embd_);
-    shared_out_ = fbuf(n * n_embd_);
     routed_x_ = fbuf(n * n_embd_);
     layer_in_ = fbuf(n * n_embd_);
     tmp_x_ = fbuf(n * n_embd_);
@@ -334,6 +398,21 @@ void Nemochonk::assign_scratch() {
     gdp_bw_ = fbuf(n * ssm_groups_ * ssm_r_);
     gdp_dec_ = fbuf(n * ssm_groups_);
     latent_normed_ = fbuf(n * moe_latent_);
+    // Everything from shared_x_ through latent_normed_ is free while Engine::moe() runs its single-up prompt experts
+    // (the shared expert's output, shared_out_, is kept apart after it since layer_tail reads it after the experts).
+    if (scratch_) {
+        moe_ws_base_ = shared_x_;
+        moe_ws_floats_ = (size_t) (((const uint8_t*) scratch_ + scratch_at_ - (const uint8_t*) shared_x_) / sizeof(float));
+    } else {
+        moe_ws_base_ = nullptr;
+        moe_ws_floats_ = 0;
+    }
+    shared_out_ = fbuf(n * n_embd_);
+}
+
+float* Nemochonk::prompt_moe_workspace(size_t* floats) {
+    if (floats) *floats = moe_ws_floats_;
+    return moe_ws_base_;
 }
 
 void Nemochonk::attention_layer(Block& B, int il, int n) {
@@ -375,7 +454,7 @@ void Nemochonk::attention_layer(Block& B, int il, int n) {
     T.mark(14, st_);
     const float scale = 1.0f / std::sqrt((float) head_dim_);
     nemochonk_attend(q_attn_, B.k_cache, B.v_cache, sel_, sel_n_, sel_stride_, pos_, n, attn_o_, head_dim_, n_head_,
-                     scale, st_, attn_split_, (size_t) 64 * 16 * 258);
+                     scale, st_, attn_split_, (size_t) 64 * 16 * 258, first < n);
     T.mark(15, st_);
     lin(B.wo, attn_o_, ao_, n);
     T.mark(16, st_);
@@ -461,10 +540,13 @@ void Nemochonk::layer_head(Layer& L, int il, int n) {
 
 void Nemochonk::moe_shared(const Layer& L, int il, int n) {
     (void) il;
+    NemoTrace& T = ntr();
+    T.mark(21, st_);
     ck(cudaMemsetAsync(fo_, 0, (size_t) n * moe_latent_ * sizeof(float), cs(st_)), "moe sum");
     lin(L.sh_up, shared_x_, g_, n);
     relu2_clamp_rows(g_, h_, n_ff_shexp_, n, config_.relu_clamp, st_);
     lin(L.sh_down, h_, shared_out_, n);
+    T.mark(22, st_);
 }
 
 void Nemochonk::layer_tail(Layer& L, int il, int n) {
@@ -482,8 +564,8 @@ void Nemochonk::layer_tail(Layer& L, int il, int n) {
     T.mark(11, st_);
     if (T.on) {
         T.wait(11);
-        std::fprintf(stderr, "NEMOTRACE il=%d n=%d tail_ms: moe_between=%.2f rms=%.2f up=%.2f axpy=%.2f hc=%.2f\n",
-                     il, n, T.ms(6,7), T.ms(7,8), T.ms(8,9), T.ms(9,10), T.ms(10,11));
+        std::fprintf(stderr, "NEMOTRACE il=%d n=%d tail_ms: moe_between=%.2f rms=%.2f up=%.2f axpy=%.2f hc=%.2f shared=%.2f exp=%.2f\n",
+                     il, n, T.ms(6,7), T.ms(7,8), T.ms(8,9), T.ms(9,10), T.ms(10,11), T.ms(21,22), T.ms(22,7));
     }
 }
 

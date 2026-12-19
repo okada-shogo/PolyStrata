@@ -1695,8 +1695,6 @@ Engine::~Engine() {
         cudaEventDestroy((cudaEvent_t) su_ecard_ready_ev_);
         su_ecard_ready_ev_ = nullptr;
     }
-    for (const auto& r : su_pin_ranges_) cudaHostUnregister(r.first);
-    su_pin_ranges_.clear();
     if (su_copy_stream_) cudaStreamDestroy(cs(su_copy_stream_));
 #endif
     if (swap_st_) cudaStreamDestroy(cs(swap_st_));
@@ -8073,6 +8071,9 @@ bool Engine::ring_plan(int* half) {
 }
 
 void Engine::reset_call_state() {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    su_small_counted_ = false;
+#endif
 #if defined(STRATA_GPU_METAL)
     metal_stage_drain();
     mstage_ev_recorded_[0] = mstage_ev_recorded_[1] = false;
@@ -10185,7 +10186,7 @@ void Engine::shared_scratch() {
     xn_ = fbuf(e);
     ao_ = fbuf(e);
     fo_ = fbuf(e);
-    g_ = fbuf(std::max(ff, 2 * card_ff));   // a routed expert's gate and up rows come out of one launch, back to back
+    g_ = fbuf(std::max(ff, card_ff));   // card_ff already holds the rows card_rows() x 2 x n_ff_exp of one launch
     u_ = nullptr;                           // (freed: no path uses a separate up buffer in the prompt batch layout)
     h_ = fbuf(std::max(ff, card_ff));
     d_ = fbuf((size_t) card_rows() * n_embd_);   // the routed experts of a few tokens, until they are added up
@@ -11280,7 +11281,14 @@ void Engine::trim() {
         trim_dropped_slot_[idx] = track_dropped ? s : nullptr;
     }
     if ((pool_ || soft_mmap_) && !kept_.empty()) trim_mapped_experts(false, 0);
-    free_h_res();
+    {
+        // Keep the pinned prompt-residual buffer between requests when the host has RAM to spare: freeing and
+        // pinning it again costs ~90 ms every prompt request (144 MiB on NemoChonk).  Under pressure it is freed.
+        const auto avail_now = effective_host_avail_bytes();
+        const bool keep = h_res_buf_.ptr && h_res_buf_.pinned && h_res_buf_.bytes <= (size_t(512) << 20) && avail_now &&
+                          *avail_now > host_min_free_bytes_ + h_res_buf_.bytes;
+        if (!keep) free_h_res();
+    }
 #if defined(STRATA_GPU_METAL)
     free_agg_buffers();
     if (metal_dq_cache_used_) dq_cache_free(st_);
@@ -11847,13 +11855,36 @@ void Engine::lin(const Dev& w, const float* x, float* y, int n, const void* xq, 
 
 void Engine::lin_multi(const Dev* const* ws, float* const* ys, int count, const float* x, int n) {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
-    if (count > 0 && count <= 3 && dense_tc_ && !recording_ && n >= kStageRows && x) {
-        bool ok = true;
+    if (count > 0 && count <= (int) prefill_q8::kMaxDecodeMats && x) {
         const int n_in = (int) ws[0]->n_in;
-        for (int i = 0; i < count && ok; ++i)
-            ok = ws[i] && ys[i] && (int) ws[i]->type == 8 && ws[i]->n_in == ws[0]->n_in && ws[i]->scale == 1.0f &&
-                 ws[i]->n_out > 0;
-        if (ok) {
+        bool all_planes = true, all_q80 = true;
+        for (int i = 0; i < count; ++i) {
+            all_planes = all_planes && ws[i] && ys[i] && (int) ws[i]->type == (int) prefill_q8::kTypeQ8Planes &&
+                         ws[i]->n_in == n_in && ws[i]->n_out > 0;
+            all_q80 = all_q80 && ws[i] && ys[i] && (int) ws[i]->type == 8 && ws[i]->n_in == n_in &&
+                      ws[i]->scale == 1.0f && ws[i]->n_out > 0;
+        }
+        if (all_planes && n >= 32 && count <= prefill_q8::kMaxSegments && dense_tc_ && !recording_ &&
+            prefill_q8::q8_tc_enabled()) {
+            const void* wp[prefill_q8::kMaxSegments] = {};
+            float sc[prefill_q8::kMaxSegments] = {};
+            int no[prefill_q8::kMaxSegments] = {};
+            for (int i = 0; i < count; ++i) {
+                wp[i] = ws[i]->p;
+                sc[i] = ws[i]->scale;
+                no[i] = (int) ws[i]->n_out;
+            }
+            if (dense_tc_->mul_q8_planes_multi(wp, sc, no, ys, count, n_in, x, n, st_)) return;
+        }
+        if (all_planes && n < 32 && q8_ && (size_t) n <= (size_t) rows_) {
+            kernels::native_quantize_q8_1(x, q8_, n_in * n, 1, st_);
+            prefill_q8::DecodeMat dm[prefill_q8::kMaxDecodeMats];
+            for (int i = 0; i < count; ++i)
+                dm[i] = {ws[i]->p, ys[i], (int) ws[i]->n_out, ws[i]->scale};
+            prefill_q8::mmvq_multi(dm, count, q8_, n_in, n, st_);
+            return;
+        }
+        if (all_q80 && n >= kStageRows && count <= 3 && dense_tc_ && !recording_) {
             const void* wp[3] = {nullptr, nullptr, nullptr};
             int no[3] = {0, 0, 0};
             for (int i = 0; i < count; ++i) {
@@ -13407,6 +13438,9 @@ Clock::time_point su_clock() { return Clock::now(); }
 const Clock::time_point su_epoch = su_clock();
 double su_at() { return std::chrono::duration<double, std::milli>(su_clock() - su_epoch).count(); }
 bool su_trace_on() { static const bool on = [] { const char* v = std::getenv("STRATA_SU_TRACE"); return v && v[0] == '1'; }(); return on; }
+bool su_wait_trace_on() { static const bool on = [] { const char* v = std::getenv("STRATA_SU_WAIT_TRACE"); return v && v[0] == '1'; }(); return on; }
+cudaEvent_t su_wait_ev[256][2] = {};
+bool su_wait_rec[256] = {};
 constexpr int kSuGpuMinTokens = 64;
 }  // namespace
 
@@ -13414,6 +13448,8 @@ int Engine::su_slot_for(int il) const {
     int ord = 0;
     for (int j = 0; j < il && j < (int) layers_.size(); ++j)
         if (layers_[(size_t) j].moe && layers_[(size_t) j].single_up) ++ord;
+    if (su_nslots_ >= 3) return ord % 3;
+    if (su_nslots_ <= 1) return 0;
     if (!su_full_slots_) {
         if (ord <= 1) return 0;
         return (ord & 1) ? 0 : 1;
@@ -13421,36 +13457,24 @@ int Engine::su_slot_for(int il) const {
     return ord & 1;
 }
 
-// The experts the second card holds for a single-up layer, when they are a contiguous range and the second card's
-// prompt scratch exists: the prompt skips uploading them and runs them on that card.
-void Engine::su_ecard_range(int il, int& e0, int& count) const {
-    e0 = 0;
-    count = 0;
-    if (!ecard_ || !su_ecard_ok_ || il < 0) return;
-    const int c = ecard_->prompt_count(il);
-    const int f = ecard_->prompt_e0(il);
-    if (c <= 0 || f < 0 || f + c > n_expert_) return;
-    e0 = f;
-    count = c;
+bool Engine::su_host_weights(int il, int e, const Layer& L, const uint8_t*& gate, const uint8_t*& up,
+                             const uint8_t*& down) const {
+    if (!L.single_up || il < 0 || il >= (int) su_host_.size() || e < 0) return false;
+    const SuHostMirror& m = su_host_[(size_t) il];
+    if (!m.gate || !m.down || e >= (int) m.idx.size()) return false;
+    const int32_t ci = m.idx[(size_t) e];
+    if (ci < 0) return false;
+    gate = m.gate + (size_t) ci * L.gu_bytes;
+    up = gate;
+    down = m.down + (size_t) ci * L.d_bytes;
+    return true;
 }
 
-bool Engine::su_pin_range_covers(const void* p, size_t bytes) const {
-    if (!p) return false;
-    if (bytes == 0) return true;
-    const uintptr_t a = (uintptr_t) p, b = a + bytes;
-    for (const auto& r : su_pin_ranges_) {
-        const uintptr_t ra = (uintptr_t) r.first, rb = ra + r.second;
-        if (a >= ra && b <= rb) return true;
-    }
-    return false;
-}
-
-// Register the uploaded expert ranges of the mapped model file with cudaHostRegister once the engine loads
-// (STRATA_SU_PIN_UPLOAD=1): a single-up prompt model (NemoChonk) copies those ranges to the first card on every
-// prompt, and the registered mapping lets the loader thread DMA straight from it (no CPU memcpy into staged pinned
-// buffers and no RAM-bandwidth contention with the inference threads).  Registration faults and copies the pages
-// (about 15 s for this model's 20 GiB), so it is a one-time load cost, skipped for models without single-up layers.
-// A range that cannot be registered keeps that layer on the staged-copy path.
+// Called once at load when STRATA_SU_PIN_UPLOAD=1: copy the experts the second card does not hold (the ones the
+// single-up prompt uploads and the CPU decode path may compute) into anonymous pinned host buffers, packed in
+// upload order per layer.  Unpinned, the loader stages each layer from the model mapping through pinned bounce
+// chunks and the CPU experts read the file mapping directly; pinning gives the loader one contiguous DMA source
+// and keeps every host expert in RAM without the COW duplication cudaHostRegister() of the file mapping caused.
 void Engine::su_register_upload_ranges() {
     if (su_pin_done_) return;
     su_pin_done_ = true;
@@ -13459,154 +13483,79 @@ void Engine::su_register_upload_ranges() {
 #if defined(_WIN32) || defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
     return;
 #else
-    if (!gg_ || n_expert_ <= 0) return;
     bool any_single_up = false;
     for (const Layer& L : layers_)
         if (L.moe && L.single_up) any_single_up = true;
     if (!any_single_up) return;
-    const size_t page = page_bytes();
-    const auto views = gg_->views();
-    std::vector<std::pair<uintptr_t, uintptr_t>> spans;
-    auto add = [&](const void* p, size_t bytes) {
-        if (!p || !bytes) return;
-        const uintptr_t a = (uintptr_t) p & ~(uintptr_t) (page - 1);
-        const uintptr_t b = ((uintptr_t) p + bytes + page - 1) & ~(uintptr_t) (page - 1);
-        for (const auto& v : views) {
-            const uintptr_t vb = (uintptr_t) v.first;
-            if (!vb) continue;
-            const uintptr_t ve = (vb + v.second + page - 1) & ~(uintptr_t) (page - 1);
-            if (a >= vb && b <= ve) {
-                spans.emplace_back(a, b);
-                return;
-            }
-        }
-    };
-    for (int il = 0; il < (int) layers_.size(); ++il) {
-        const Layer& L = layers_[(size_t) il];
-        if (!L.moe || !L.single_up || !L.exp_gate || !L.exp_down) continue;
-        int e0 = 0, k = 0;
-        if (ecard_) {
-            const int c = ecard_->prompt_count(il), f = ecard_->prompt_e0(il);
-            if (c > 0 && f >= 0 && f + c <= n_expert_) {
-                e0 = f;
-                k = c;
-            }
-        }
-        const int ranges[2][2] = {{0, e0}, {e0 + k, n_expert_ - e0 - k}};
-        for (const auto& r : ranges) {
-            if (r[1] <= 0) continue;
-            add(L.exp_gate + (size_t) r[0] * L.gu_bytes, (size_t) r[1] * L.gu_bytes);
-            add(L.exp_down + (size_t) r[0] * L.d_bytes, (size_t) r[1] * L.d_bytes);
-        }
-    }
-    if (spans.empty()) return;
-    std::sort(spans.begin(), spans.end());
-    std::vector<std::pair<uintptr_t, uintptr_t>> merged;
-    for (const auto& s : spans) {
-        if (!merged.empty() && s.first <= merged.back().second)
-            merged.back().second = std::max(merged.back().second, s.second);
-        else
-            merged.push_back(s);
-    }
+    su_host_.assign(layers_.size(), SuHostMirror{});
     const Clock::time_point t0 = Clock::now();
     size_t total = 0;
-    for (const auto& m : merged) {
-        const size_t bytes = (size_t) (m.second - m.first);
-        const cudaError_t e = cudaHostRegister((void*) m.first, bytes, cudaHostRegisterPortable);
-        if (e != cudaSuccess) {
-            (void) cudaGetLastError();
-            std::fprintf(stderr, "strata-poly: single-up upload pinning stopped at %.2f GiB: %s\n",
-                         double(total) / 1073741824.0, cudaGetErrorString(e));
-            break;
+    int built = 0;
+    for (int il = 0; il < (int) layers_.size(); ++il) {
+        const Layer& L = layers_[(size_t) il];
+        if (!L.moe || !L.single_up || !L.exp_gate || !L.exp_down || L.exp_up != L.exp_gate ||
+            L.gu_stride != L.gu_bytes)
+            continue;
+        SuHostMirror& m = su_host_[(size_t) il];
+        m.idx.assign((size_t) n_expert_, -1);
+        int k = 0;
+        for (int e = 0; e < n_expert_; ++e) {
+            if (ecard_ && ecard_->slot(il, e)) continue;
+            m.idx[(size_t) e] = k++;
         }
-        su_pin_ranges_.emplace_back((void*) m.first, bytes);
+        m.count = k;
+        if (k == 0) continue;
+        try {
+            m.gate = (uint8_t*) hmalloc((size_t) k * L.gu_bytes, "single-up expert host mirror (up)");
+            m.down = (uint8_t*) hmalloc((size_t) k * L.d_bytes, "single-up expert host mirror (down)");
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "strata-poly: single-up host mirror failed for layer %d: %s\n", il, e.what());
+            m.gate = m.down = nullptr;
+            m.count = 0;
+            m.idx.clear();
+            continue;
+        }
+        int ci = 0;
+        for (int e = 0; e < n_expert_; ++e) {
+            if (m.idx[(size_t) e] < 0) continue;
+            std::memcpy(m.gate + (size_t) ci * L.gu_bytes, L.exp_gate + (size_t) e * L.gu_bytes, L.gu_bytes);
+            std::memcpy(m.down + (size_t) ci * L.d_bytes, L.exp_down + (size_t) e * L.d_bytes, L.d_bytes);
+            ++ci;
+        }
+        const size_t bytes = (size_t) k * (L.gu_bytes + L.d_bytes);
         total += bytes;
+        ++built;
     }
-    su_pinned_bytes_ = total;
-    if (total > 0)
+    if (built)
         std::fprintf(stderr,
-                     "strata-poly: single-up prompt upload: pinned %.2f GiB of expert file pages in %.1f s (%zu ranges)\n",
-                     double(total) / 1073741824.0, ms_since(t0) / 1000.0, su_pin_ranges_.size());
+                     "strata-poly: single-up host mirror: copied %.2f GiB for %d layers into pinned host memory in "
+                     "%.1f s\n",
+                     double(total) / 1073741824.0, built, ms_since(t0) / 1000.0);
 #endif
-}
-
-// The arena experts of a single-up layer, when they are the contiguous prefix slots 0..k-1 of the layer: the prompt
-// runs them straight from their cached slots and uploads only the rest.  (fill_expert_cache lays a layer's slots
-// side by side in expert order; a cache resized along another order gives 0 and the whole layer is uploaded.)
-int Engine::su_arena_prefix(const Layer& L) const {
-    if (!L.single_up || L.slot.empty() || !L.slot[0] || L.slot_bytes == 0) {
-        static bool once_early = false;
-        if (std::getenv("STRATA_SU_TRACE") && !once_early) {
-            once_early = true;
-            int first = -1, cnt = 0;
-            for (int e = 0; e < (int) L.slot.size(); ++e)
-                if (L.slot[(size_t) e]) {
-                    if (first < 0) first = e;
-                    ++cnt;
-                }
-            std::fprintf(stderr,
-                         "SUTRACE_ARENA early: this=%p ce=%d single=%d slot_n=%zu slot0=%p slot_bytes=%zu gu2=%zu "
-                         "cached=%d first=%d\n",
-                         (const void*) this, cached_experts(), (int) L.single_up, L.slot.size(),
-                         (void*) (L.slot.empty() ? nullptr : L.slot[0]), L.slot_bytes, L.gu2(), cnt, first);
-            if (first >= 0) {
-                const ptrdiff_t d1 = (ptrdiff_t) (L.slot[(size_t) first + 1] - L.slot[(size_t) first]);
-                std::fprintf(stderr, "SUTRACE_ARENA early: diff1=%td\n", d1);
-            }
-            int per[64] = {}, tot = 0;
-            for (const Layer& LL : layers_) {
-                int c = 0, f = -1;
-                for (int e = 0; e < (int) LL.slot.size(); ++e)
-                    if (LL.slot[(size_t) e]) {
-                        if (f < 0) f = e;
-                        ++c;
-                    }
-                if (c && tot < 64) {
-                    per[tot] = c;
-                }
-                if (c) {
-                    ++tot;
-                    if (std::getenv("STRATA_SU_TRACE") && !once_early) (void) f;
-                }
-            }
-            std::fprintf(stderr, "SUTRACE_ARENA layers_with_cache=%d first_counts=%d,%d,%d,%d\n", tot, per[0], per[1],
-                         per[2], per[3]);
-        }
-        return 0;
-    }
-    const uint8_t* const base = L.slot[0];
-    int k = 0;
-    while (k < (int) L.slot.size() && L.slot[(size_t) k]) {
-        if (L.slot[(size_t) k] != base + (size_t) k * L.slot_bytes) {
-            static bool once = false;
-            if (std::getenv("STRATA_SU_TRACE") && !once) {
-                once = true;
-                std::fprintf(stderr, "SUTRACE_ARENA mismatch k=%d base=%p slot=%p diff=%td slot_bytes=%zu\n", k,
-                             (void*) base, (void*) L.slot[(size_t) k],
-                             (ptrdiff_t) (L.slot[(size_t) k] - base), L.slot_bytes);
-            }
-            return 0;
-        }
-        ++k;
-    }
-    static bool once_ok = false;
-    if (std::getenv("STRATA_SU_TRACE") && !once_ok) {
-        once_ok = true;
-        std::fprintf(stderr, "SUTRACE_ARENA prefix=%d base=%p slot_bytes=%zu\n", k, (void*) base, L.slot_bytes);
-    }
-    return k;
 }
 
 bool Engine::su_ensure_buffers() {
     if (su_buffers_ready_) return true;
     int max_ein = 0, max_eout = 0, ord = 0;
-    size_t max_up = 0, max_down_all = 0, max_down_tail = 0;
-    for (const Layer& LL : layers_) {
+    size_t max_up = 0, max_down_all = 0, max_down_tail = 0, max_down_slot0 = 0, max_down_slot1 = 0;
+    size_t max_down3[3] = {0, 0, 0};
+    const size_t n_layers = layers_.size();
+    for (size_t ill = 0; ill < n_layers; ++ill) {
+        const Layer& LL = layers_[ill];
         if (!LL.moe || !LL.single_up) continue;
-        max_up = std::max(max_up, (size_t) n_expert_ * std::max(LL.gu_stride, LL.gu_bytes));
-        const size_t dn = (size_t) n_expert_ * LL.d_bytes;
+        // Only the experts the second card does not hold are copied into the slot; size the slot for that count.
+        int upc = n_expert_;
+        if (ecard_) {
+            const int c = ecard_->prompt_count((int) ill);
+            if (c > 0) upc = n_expert_ - c;
+        }
+        max_up = std::max(max_up, (size_t) upc * std::max(LL.gu_stride, LL.gu_bytes));
+        const size_t dn = (size_t) upc * LL.d_bytes;
         max_down_all = std::max(max_down_all, dn);
         if (ord >= 2) max_down_tail = std::max(max_down_tail, dn);
+        if (ord & 1) max_down_slot1 = std::max(max_down_slot1, dn);
+        else max_down_slot0 = std::max(max_down_slot0, dn);
+        max_down3[ord % 3] = std::max(max_down3[ord % 3], dn);
         max_ein = std::max(max_ein, LL.exp_in_width(n_embd_));
         max_eout = std::max(max_eout, LL.exp_out_width(n_embd_));
         ++ord;
@@ -13615,18 +13564,22 @@ bool Engine::su_ensure_buffers() {
     const int used = n_used_;
     const size_t b_ints = (size_t) (n_expert_ + 1) * sizeof(int32_t);
     const bool two_slots = ord >= 2;
-    const size_t max_down0 = max_down_all;
-    const size_t max_down1 = max_down_tail;
+    const size_t max_down0 = max_down_slot0;
+    const size_t max_down1_full = max_down_slot1;
     size_t free_b = 0, total_b = 0;
     if (!st_ || cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
         (void) cudaGetLastError();
         return false;
     }
-    auto scratch_total = [&](int ct) {
+    size_t ws_floats = 0;
+    float* const ws = prompt_moe_workspace(&ws_floats);
+    const size_t ws_bytes = ws ? ws_floats * sizeof(float) : 0;
+    auto ws_need = [&](int ct) {
         const size_t cu = (size_t) ct * used;
-        return (size_t) ct * max_ein * 5 / 4 + 256 + cu * n_ff_exp_ * sizeof(float) + 256 +
-               cu * n_ff_exp_ * 5 / 4 + 256 + cu * max_eout * sizeof(float) + 256 + b_ints +
-               3 * cu * sizeof(int32_t) + cu * sizeof(float);
+        const auto up256 = [](size_t x) { return (x + 255) & ~size_t(255); };
+        return up256((size_t) ct * (size_t) max_ein * 5 / 4 + 256) +
+               up256(cu * (size_t) n_ff_exp_ * sizeof(float) + 256) +
+               up256(cu * (size_t) n_ff_exp_ * 5 / 4 + 256);
     };
     int cap_tokens = std::max(1, 5120 / used);
     if (cap_tokens > 1024) cap_tokens = 1024;
@@ -13634,19 +13587,53 @@ bool Engine::su_ensure_buffers() {
         const int want = std::atoi(v);
         if (want > 0) cap_tokens = std::max(32, std::min(cap_tokens, want));
     }
+    const bool borrow_ws = ws != nullptr && ws_bytes >= ws_need(cap_tokens);
+    auto scratch_total = [&](int ct) {
+        // down_out borrows h_ (see below) and the activation buffers may borrow the architecture's prompt scratch,
+        // so neither takes VRAM of its own here.
+        const size_t cu = (size_t) ct * used;
+        size_t n = b_ints + 3 * cu * sizeof(int32_t) + cu * sizeof(float);
+        if (!borrow_ws)
+            n += (size_t) ct * max_ein * 5 / 4 + 256 + cu * n_ff_exp_ * sizeof(float) + 256 +
+                 cu * n_ff_exp_ * 5 / 4 + 256;
+        return n;
+    };
+    const bool three_possible = ord >= 3;
+    const size_t slots2_full = max_up + max_down0 + (two_slots ? max_up + max_down1_full : 0);
+    const size_t slots2_deg = max_up + max_down_all + (two_slots ? max_up + max_down_tail : 0);
+    const size_t slots3_full =
+        three_possible ? 3 * max_up + max_down3[0] + max_down3[1] + max_down3[2] : SIZE_MAX;
     size_t margin = 64ull << 20;
-    size_t slots_total = max_up + max_down0 + (two_slots ? max_up + max_down_all : 0);
-    if (free_b < slots_total + scratch_total(cap_tokens) + margin) {
+    if (free_b < slots2_full + scratch_total(cap_tokens) + margin) {
         try {
             shrink_cache(std::max<size_t>(1, arena_.mapped));
         } catch (...) {
         }
         (void) cudaMemGetInfo(&free_b, &total_b);
     }
-    bool full_slots = two_slots && free_b >= slots_total + scratch_total(cap_tokens) + margin;
-    if (!full_slots && two_slots) {
+    bool full_slots = false;
+    size_t slots_total = 0;
+    size_t down_cap[3] = {0, 0, 0};
+    bool allow_three = three_possible;
+    if (const char* v = std::getenv("STRATA_SU_NSLOTS"); v && *v) allow_three = allow_three && std::atoi(v) >= 3;
+    if (allow_three && free_b >= slots3_full + scratch_total(cap_tokens) + (64ull << 20)) {
+        su_nslots_ = 3;
+        full_slots = true;
+        margin = 64ull << 20;
+        slots_total = slots3_full;
+        down_cap[0] = max_down3[0];
+        down_cap[1] = max_down3[1];
+        down_cap[2] = max_down3[2];
+    } else if (two_slots && free_b >= slots2_full + scratch_total(cap_tokens) + margin) {
+        su_nslots_ = 2;
+        full_slots = true;
+        slots_total = slots2_full;
+        down_cap[0] = max_down0;
+        down_cap[1] = max_down1_full;
+    } else if (two_slots) {
+        su_nslots_ = 2;
         margin = 128ull << 20;
-        slots_total = max_up + max_down0 + max_up + max_down1;
+        slots_total = slots2_deg;
         if (free_b < slots_total + scratch_total(cap_tokens) + margin) {
             try {
                 shrink_cache(std::max<size_t>(1, arena_.mapped));
@@ -13655,6 +13642,13 @@ bool Engine::su_ensure_buffers() {
             (void) cudaMemGetInfo(&free_b, &total_b);
         }
         while (cap_tokens > 64 && free_b < slots_total + scratch_total(cap_tokens) + margin) cap_tokens /= 2;
+        down_cap[0] = max_down_all;
+        down_cap[1] = max_down_tail;
+    } else {
+        su_nslots_ = 1;
+        full_slots = false;
+        slots_total = max_up + max_down0;
+        down_cap[0] = max_down0;
     }
     if (free_b < slots_total + scratch_total(cap_tokens) + margin) return false;
     const size_t cap_uses = (size_t) cap_tokens * used;
@@ -13664,20 +13658,19 @@ bool Engine::su_ensure_buffers() {
     const size_t need_down_out = cap_uses * (size_t) max_eout * sizeof(float) + 256;
     const size_t c_ints = cap_uses * sizeof(int32_t);
     const size_t c_floats = cap_uses * sizeof(float);
-    const size_t slot1_down = full_slots ? max_down_all : max_down1;
     if (std::getenv("STRATA_SU_TRACE"))
-        std::fprintf(stderr, "SUTRACE_BUF chunk=%d free=%zu total=%zu slots=%zu scratch=%zu up_mib=%zu down0_mib=%zu "
-                             "down1_mib=%zu full=%d\n",
+        std::fprintf(stderr, "SUTRACE_BUF chunk=%d free=%zu total=%zu slots=%zu scratch=%zu up_mib=%zu down_mib=%zu,%zu,%zu "
+                             "nslots=%d full=%d borrow=%d\n",
                      cap_tokens, free_b >> 20, (slots_total + scratch_total(cap_tokens)) >> 20, slots_total >> 20,
-                     scratch_total(cap_tokens) >> 20, max_up >> 20, max_down0 >> 20, slot1_down >> 20,
-                     (int) full_slots);
+                     scratch_total(cap_tokens) >> 20, max_up >> 20, down_cap[0] >> 20, down_cap[1] >> 20,
+                     down_cap[2] >> 20, su_nslots_, (int) full_slots, (int) borrow_ws);
     try {
         if (!su_copy_stream_) {
             cudaStream_t cs_ = nullptr;
             ck(cudaStreamCreateWithFlags(&cs_, cudaStreamNonBlocking), "single-up copy stream");
             su_copy_stream_ = cs_;
         }
-        for (int i = 0; i < 2; ++i) {
+        for (int i = 0; i < su_nslots_; ++i) {
             SuSlot& sl = su_slots_[i];
             if (!sl.ready_ev) {
                 cudaEvent_t ev = nullptr;
@@ -13691,42 +13684,48 @@ bool Engine::su_ensure_buffers() {
                 ck(cudaEventRecord((cudaEvent_t) sl.release_ev, cs(st_)), "single-up release event");
             }
         }
-        SuSlot& s0 = su_slots_[0];
-        if (!s0.up) {
-            s0.up = dmalloc(max_up, "single-up prompt weights (slot0 up)");
-            s0.up_cap = max_up;
-        }
-        if (!s0.down) {
-            s0.down = dmalloc(max_down0, "single-up prompt weights (slot0 down)");
-            s0.down_cap = max_down0;
-        }
-        if (two_slots) {
-            SuSlot& s1 = su_slots_[1];
-            if (!s1.up) {
-                s1.up = dmalloc(max_up, "single-up prompt weights (slot1 up)");
-                s1.up_cap = max_up;
+        for (int i = 0; i < su_nslots_; ++i) {
+            SuSlot& sl = su_slots_[i];
+            if (!sl.up) {
+                sl.up = dmalloc(max_up, "single-up prompt weights (slot up)");
+                sl.up_cap = max_up;
             }
-            if (!s1.down) {
-                s1.down = dmalloc(slot1_down, "single-up prompt weights (slot1 down)");
-                s1.down_cap = slot1_down;
+            if (!sl.down) {
+                sl.down = dmalloc(down_cap[i], "single-up prompt weights (slot down)");
+                sl.down_cap = down_cap[i];
             }
         }
-        if (su_xq_up_cap_ < need_xq_up) {
-            su_xq_up_ = dmalloc(need_xq_up, "single-up prompt activations");
+        if (borrow_ws && ws_bytes >= ws_need(cap_tokens)) {
+            const auto up256 = [](size_t x) { return (x + 255) & ~size_t(255); };
+            uint8_t* p = (uint8_t*) ws;
+            su_xq_up_ = p;
             su_xq_up_cap_ = need_xq_up;
-        }
-        if (su_up_out_cap_ < need_up_out) {
-            su_up_out_ = dmalloc(need_up_out, "single-up prompt up output");
+            p += up256(need_xq_up);
+            su_up_out_ = p;
             su_up_out_cap_ = need_up_out;
-        }
-        if (su_xq_down_cap_ < need_xq_down) {
-            su_xq_down_ = dmalloc(need_xq_down, "single-up prompt down input");
+            p += up256(need_up_out);
+            su_xq_down_ = p;
             su_xq_down_cap_ = need_xq_down;
+            su_ws_borrowed_ = true;
+        } else {
+            su_ws_borrowed_ = false;
+            if (su_xq_up_cap_ < need_xq_up) {
+                su_xq_up_ = dmalloc(need_xq_up, "single-up prompt activations");
+                su_xq_up_cap_ = need_xq_up;
+            }
+            if (su_up_out_cap_ < need_up_out) {
+                su_up_out_ = dmalloc(need_up_out, "single-up prompt up output");
+                su_up_out_cap_ = need_up_out;
+            }
+            if (su_xq_down_cap_ < need_xq_down) {
+                su_xq_down_ = dmalloc(need_xq_down, "single-up prompt down input");
+                su_xq_down_cap_ = need_xq_down;
+            }
         }
         // down_out borrows the scratch's h_ buffer (rows_ x max(n_ff_,...) floats, unused while the routed experts
         // run after moe_shared on the same stream): saves its 15 MiB of VRAM for the prompt residual rows/cache.
         (void) need_down_out;
-        for (int i = 0; i < 2; ++i) {
+        for (int i = 0; i < 3; ++i) {
             if (!su_stage_ev_[i]) {
                 cudaEvent_t ev = nullptr;
                 ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "single-up staging event");
@@ -13772,7 +13771,7 @@ bool Engine::su_ensure_buffers() {
     } catch (...) {
         return false;
     }
-    if (!su_stage_[0] && !su_stage_[1]) {
+    if (!su_stage_[0] && !su_stage_[1] && !su_stage_[2]) {
         // Ping-pong pinned chunks: the loader copies the next chunk on the CPU while the copy engine transfers the
         // previous one, so a layer's host memcpy and PCIe DMA overlap instead of running one after the other.
         size_t chunk = 16ull << 20;
@@ -13781,7 +13780,7 @@ bool Engine::su_ensure_buffers() {
             if (mb > 0) chunk = (size_t) mb << 20;
         }
         const size_t stage_cap = 2 * chunk;
-        for (int i = 0; i < 2; ++i) {
+        for (int i = 0; i < 3; ++i) {
             try {
                 su_stage_[i] = hmalloc(stage_cap, "single-up pinned staging");
                 su_stage_cap_ = stage_cap;
@@ -13845,10 +13844,10 @@ void Engine::su_prefetch_scan(int il) {
     if (il < 0) il = 0;
     su_armed_il_ = il;
     int started = 0;
-    int max_start = 2;
+    int max_start = su_nslots_ > 0 ? su_nslots_ : 2;
     if (const char* v = std::getenv("STRATA_SU_PREFETCH"); v && *v) {
         const int want = std::atoi(v);
-        if (want > 0) max_start = std::max(1, std::min(2, want));
+        if (want > 0) max_start = std::max(1, std::min(3, want));
     }
     for (int j = il; j < n_layer_ && started < max_start; ++j) {
         Layer& L = layers_[(size_t) j];
@@ -13871,20 +13870,34 @@ void Engine::su_prefetch_scan(int il) {
         const int e_in = L.exp_in_width(n_embd_), n_ff = n_ff_exp_;
         if (!kernels::gemm_iq_i8_takes((int) L.gu_type, e_in) || !kernels::gemm_iq_i8_takes((int) L.d_type, n_ff))
             continue;
-        const size_t upb_full = (size_t) n_expert_ * L.gu_bytes;
-        const size_t dnb_full = (size_t) n_expert_ * L.d_bytes;
-        if (!sl.up || sl.up_cap < upb_full || !sl.down || sl.down_cap < dnb_full) continue;
-        int ec_e0 = 0, ec_k = 0;
-        su_ecard_range(j, ec_e0, ec_k);
-        if (ec_k == 0) ec_e0 = 0;
-        const int up_cnt[2] = {ec_e0, n_expert_ - ec_e0 - ec_k};
-        const int up_start[2] = {0, ec_e0 + ec_k};
-        const uint8_t* up_src[2] = {L.exp_gate + (size_t) up_start[0] * L.gu_bytes,
-                                    L.exp_gate + (size_t) up_start[1] * L.gu_bytes};
-        const uint8_t* down_src[2] = {L.exp_down + (size_t) up_start[0] * L.d_bytes,
-                                      L.exp_down + (size_t) up_start[1] * L.d_bytes};
-        const size_t up_len[2] = {(size_t) up_cnt[0] * L.gu_bytes, (size_t) up_cnt[1] * L.gu_bytes};
-        const size_t down_len[2] = {(size_t) up_cnt[0] * L.d_bytes, (size_t) up_cnt[1] * L.d_bytes};
+        std::vector<int> ec_ids;
+        if (ecard_ && su_ecard_ok_) ec_ids = ecard_->prompt_ids(j);
+        std::vector<uint8_t> is_ec((size_t) n_expert_, 0);
+        for (int e : ec_ids)
+            if (e >= 0 && e < n_expert_) is_ec[(size_t) e] = 1;
+        struct SuRun {
+            int e, cnt, dst;   // source expert, count; packed destination expert index
+        };
+        std::vector<SuRun> runs;
+        int up_cnt = 0;
+        for (int e = 0; e < n_expert_;) {
+            if (is_ec[(size_t) e]) {
+                ++e;
+                continue;
+            }
+            const int e0 = e;
+            while (e < n_expert_ && !is_ec[(size_t) e]) ++e;
+            runs.push_back({e0, e - e0, up_cnt});
+            up_cnt += e - e0;
+        }
+        const size_t upb_need = (size_t) up_cnt * L.gu_bytes;
+        const size_t dnb_need = (size_t) up_cnt * L.d_bytes;
+        if (!sl.up || sl.up_cap < upb_need || !sl.down || sl.down_cap < dnb_need) continue;
+        const bool mir = j < (int) su_host_.size() && su_host_[j].gate && su_host_[j].down &&
+                         su_host_[j].count == up_cnt;
+        const uint8_t* const gate_ptr = mir ? su_host_[j].gate : L.exp_gate;
+        const uint8_t* const down_ptr = mir ? su_host_[j].down : L.exp_down;
+        const size_t gu_b = L.gu_bytes, dn_b = L.d_bytes;
         if (sl.loader.joinable()) sl.loader.join();
         sl.il = j;
         sl.ready = true;
@@ -13903,10 +13916,7 @@ void Engine::su_prefetch_scan(int il) {
         void* const stage = su_stage_[s];
         void* const stage_ev = su_stage_ev_[s];
         const bool use_stage = stage != nullptr && stage_ev != nullptr && !std::getenv("STRATA_SU_DIRECT");
-        const bool pinned_src = su_pin_range_covers(up_src[0], up_len[0]) &&
-                                su_pin_range_covers(up_src[1], up_len[1]) &&
-                                su_pin_range_covers(down_src[0], down_len[0]) &&
-                                su_pin_range_covers(down_src[1], down_len[1]);
+        const bool pinned_src = mir;
         const int load_il = j;
         const double t_enq = su_at();
         sl.loader = std::thread([=]() {
@@ -13957,25 +13967,36 @@ void Engine::su_prefetch_scan(int il) {
                         }
                     }
                 };
-                size_t doff = 0;
-                for (int r = 0; r < 2 && e1 == cudaSuccess; ++r) {
-                    if (up_len[r] == 0) continue;
-                    if (pinned_src)
-                        e1 = cudaMemcpyAsync((char*) up_dst + doff, up_src[r], up_len[r], cudaMemcpyHostToDevice,
-                                             (cudaStream_t) stream);
-                    else
-                        pump(up_src[r], (char*) up_dst + doff, up_len[r]);
-                    doff += up_len[r];
-                }
-                doff = 0;
-                for (int r = 0; r < 2 && e1 == cudaSuccess; ++r) {
-                    if (down_len[r] == 0) continue;
-                    if (pinned_src)
-                        e1 = cudaMemcpyAsync((char*) down_dst + doff, down_src[r], down_len[r], cudaMemcpyHostToDevice,
-                                             (cudaStream_t) stream);
-                    else
-                        pump(down_src[r], (char*) down_dst + doff, down_len[r]);
-                    doff += down_len[r];
+                if (mir) {
+                    if (up_cnt > 0) {
+                        const size_t bytes = (size_t) up_cnt * gu_b;
+                        e1 = cudaMemcpyAsync(up_dst, gate_ptr, bytes, cudaMemcpyHostToDevice, (cudaStream_t) stream);
+                    }
+                    if (e1 == cudaSuccess && up_cnt > 0) {
+                        const size_t bytes = (size_t) up_cnt * dn_b;
+                        e1 = cudaMemcpyAsync(down_dst, down_ptr, bytes, cudaMemcpyHostToDevice, (cudaStream_t) stream);
+                    }
+                } else {
+                    for (const SuRun& r : runs) {
+                        if (e1 != cudaSuccess) break;
+                        const void* src = gate_ptr + (size_t) r.e * gu_b;
+                        void* dst = (char*) up_dst + (size_t) r.dst * gu_b;
+                        const size_t bytes = (size_t) r.cnt * gu_b;
+                        if (pinned_src)
+                            e1 = cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, (cudaStream_t) stream);
+                        else
+                            pump(src, dst, bytes);
+                    }
+                    for (const SuRun& r : runs) {
+                        if (e1 != cudaSuccess) break;
+                        const void* src = down_ptr + (size_t) r.e * dn_b;
+                        void* dst = (char*) down_dst + (size_t) r.dst * dn_b;
+                        const size_t bytes = (size_t) r.cnt * dn_b;
+                        if (pinned_src)
+                            e1 = cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, (cudaStream_t) stream);
+                        else
+                            pump(src, dst, bytes);
+                    }
                 }
             }
             const double t2 = su_at();
@@ -14021,10 +14042,38 @@ void Engine::su_layer_done(int il) {
 // su_buffers_ready_ = false makes the next prompt allocate them again (shrinking the cache as it did the first time).
 void Engine::release_su_for_decode() {
     if (!su_buffers_ready_) return;
+    const double rel_t0 = su_at();
     for (SuSlot& sl : su_slots_)
         if (sl.loader.joinable()) sl.loader.join();
     ck(cudaStreamSynchronize(cs(st_)), "single-up before decode cache");
     if (su_copy_stream_) ck(cudaStreamSynchronize(cs(su_copy_stream_)), "single-up before decode cache");
+    if (dev_res_) {
+        dfree(dev_res_);
+        dev_res_ = nullptr;
+        dev_res_bytes_ = 0;
+    }
+    if (su_wait_trace_on()) {
+        double sum = 0, mx = 0;
+        int n = 0;
+        for (int il = 0; il < 256; ++il) {
+            if (!su_wait_rec[il] || !su_wait_ev[il][0]) continue;
+            float t = 0.f;
+            cudaEventElapsedTime(&t, su_wait_ev[il][0], su_wait_ev[il][1]);
+            sum += t;
+            if (t > mx) mx = t;
+            ++n;
+            su_wait_rec[il] = false;
+        }
+        if (n) std::fprintf(stderr, "SUTRACE_WAITSUM layers=%d sum=%.2f ms max=%.2f ms\n", n, sum, mx);
+        if (n && su_trace_on()) {
+            for (int il = 0; il < 256; ++il) {
+                if (!su_wait_ev[il][0]) continue;
+                float t = 0.f;
+                cudaEventElapsedTime(&t, su_wait_ev[il][0], su_wait_ev[il][1]);
+                if (t > 0.2f) std::fprintf(stderr, "SUTRACE_WAITLAYER il=%d ms=%.2f\n", il, t);
+            }
+        }
+    }
     for (SuSlot& sl : su_slots_) {
         if (sl.up) dfree(sl.up);
         if (sl.down) dfree(sl.down);
@@ -14034,9 +14083,14 @@ void Engine::release_su_for_decode() {
         sl.ready = sl.waiting_upload = sl.loading = sl.ok = false;
         sl.done = true;
     }
-    for (void** p : {&su_xq_up_, &su_up_out_, &su_xq_down_}) {
-        if (*p) dfree(*p);
-        *p = nullptr;
+    if (su_ws_borrowed_) {
+        su_xq_up_ = su_up_out_ = su_xq_down_ = nullptr;
+        su_ws_borrowed_ = false;
+    } else {
+        for (void** p : {&su_xq_up_, &su_up_out_, &su_xq_down_}) {
+            if (*p) dfree(*p);
+            *p = nullptr;
+        }
     }
     su_xq_up_cap_ = su_up_out_cap_ = su_xq_down_cap_ = 0;
     for (int r = 0; r < kSuMetaRing; ++r) {
@@ -14056,8 +14110,8 @@ void Engine::release_su_for_decode() {
             const size_t want = fb - (64ull << 20);
             const int added = grow_cache(want, false);
             if (su_trace_on())
-                std::fprintf(stderr, "SUTRACE_DECODE released su slots; cache +%d experts (arena %.1f GiB free %.1f MiB)\n",
-                             added, double(arena_.mapped) / 1073741824.0, double(fb) / 1048576.0);
+                std::fprintf(stderr, "SUTRACE_DECODE released su slots; cache +%d experts (arena %.1f GiB free %.1f MiB) at=%.1f dt=%.1f\n",
+                             added, double(arena_.mapped) / 1073741824.0, double(fb) / 1048576.0, su_at(), su_at() - rel_t0);
         }
     }
 }
@@ -14072,6 +14126,17 @@ bool Engine::single_up_prompt_gpu(Layer& L, int il, int n) {
         return false;
     if (n < kSuGpuMinTokens && su_armed_il_ != il) return false;   // standalone small calls keep the cached CPU path
     static const bool su_trace = su_trace_on();
+    static const bool gpu_trace = [] {
+        const char* v = std::getenv("STRATA_SU_GPU_TRACE");
+        return v && v[0] == '1';
+    }();
+    static cudaEvent_t gev[10] = {};
+    if (gpu_trace)
+        for (int i = 0; i < 10; ++i)
+            if (!gev[i]) cudaEventCreate(&gev[i]);
+    const auto gmark = [&](int i) {
+        if (gpu_trace) cudaEventRecord(gev[i], cs(st_));
+    };
     const Clock::time_point t_helper = su_clock();
     double t_upload = 0, t_route = 0, t_group = 0, t_sync = 0, t_launch = 0;
     const int e_in = L.exp_in_width(n_embd_), e_out = L.exp_out_width(n_embd_), n_ff = n_ff_exp_;
@@ -14081,27 +14146,53 @@ bool Engine::single_up_prompt_gpu(Layer& L, int il, int n) {
     if (!kernels::gemm_iq_i8_takes((int) L.gu_type, e_in) || !kernels::gemm_iq_i8_takes((int) L.d_type, n_ff)) return false;
     if (!su_ensure_buffers()) return false;
     const int used = n_used_;
-    int ec_e0 = 0, ec_k = 0;
-    su_ecard_range(il, ec_e0, ec_k);
-    const int upload_cnt[2] = {ec_e0, n_expert_ - ec_e0 - ec_k};
-    const int upload_start[2] = {0, ec_e0 + ec_k};
-    const size_t up_len[2] = {(size_t) upload_cnt[0] * L.gu_bytes, (size_t) upload_cnt[1] * L.gu_bytes};
-    const size_t down_len[2] = {(size_t) upload_cnt[0] * L.d_bytes, (size_t) upload_cnt[1] * L.d_bytes};
-    const int k_upload = upload_cnt[0] + upload_cnt[1];
-    const size_t up_bytes_full = (size_t) n_expert_ * L.gu_bytes;
-    const size_t down_bytes_full = (size_t) n_expert_ * L.d_bytes;
+    std::vector<int> ec_ids;
+    if (ecard_ && su_ecard_ok_) ec_ids = ecard_->prompt_ids(il);
+    const int ec_k = (int) ec_ids.size();
+    std::vector<uint8_t> is_ec((size_t) n_expert_, 0);
+    for (int e : ec_ids)
+        if (e >= 0 && e < n_expert_) is_ec[(size_t) e] = 1;
+    struct SuRun {
+        int e, cnt, dst;
+    };
+    std::vector<SuRun> upload_runs;
+    int upload_n = 0;
+    for (int e = 0; e < n_expert_;) {
+        if (is_ec[(size_t) e]) {
+            ++e;
+            continue;
+        }
+        const int e0 = e;
+        while (e < n_expert_ && !is_ec[(size_t) e]) ++e;
+        upload_runs.push_back({e0, e - e0, upload_n});
+        upload_n += e - e0;
+    }
+    const int k_upload = upload_n;
+    const size_t up_bytes_need = (size_t) k_upload * L.gu_bytes;
+    const size_t down_bytes_need = (size_t) k_upload * L.d_bytes;
     const int s = su_slot_for(il);
     SuSlot& sl = su_slots_[s];
     // A short tail pack of a prompt read (n < kSuGpuMinTokens) reuses the layer's experts the earlier pack of the same
     // layer uploaded into this slot during this read; standalone small calls stay on the CPU/cached-expert path.
     if (n < kSuGpuMinTokens && !(sl.il == il && sl.ready && sl.ok && !sl.done)) return false;
-    if (!sl.up || sl.up_cap < up_bytes_full || !sl.down || sl.down_cap < down_bytes_full) return false;
+    if (!sl.up || sl.up_cap < up_bytes_need || !sl.down || sl.down_cap < down_bytes_need) return false;
     bool uploaded = false;
     if (sl.il == il && sl.ready) {
         if (sl.loader.joinable()) sl.loader.join();
         if (!sl.ok) return false;
         if (sl.waiting_upload) {
+            const bool wt = su_wait_trace_on() && il >= 0 && il < 256;
+            if (wt) {
+                if (!su_wait_ev[il][0]) {
+                    for (int q = 0; q < 2; ++q) cudaEventCreate(&su_wait_ev[il][q]);
+                }
+                cudaEventRecord(su_wait_ev[il][0], cs(st_));
+            }
             ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) sl.ready_ev, 0), "single-up prompt weights");
+            if (wt) {
+                cudaEventRecord(su_wait_ev[il][1], cs(st_));
+                su_wait_rec[il] = true;
+            }
             sl.waiting_upload = false;
         }
     } else {
@@ -14111,21 +14202,26 @@ bool Engine::single_up_prompt_gpu(Layer& L, int il, int n) {
             if (su_copy_stream_) ck(cudaStreamSynchronize(cs(su_copy_stream_)), "single-up prompt weights");
         }
         const Clock::time_point tu = su_clock();
-        size_t doff = 0;
-        for (int r = 0; r < 2; ++r) {
-            if (up_len[r])
-                ck(cudaMemcpyAsync((char*) sl.up + doff, L.exp_gate + (size_t) upload_start[r] * L.gu_bytes,
-                                   up_len[r], cudaMemcpyHostToDevice, cs(st_)),
+        const bool mir_ok = il < (int) su_host_.size() && su_host_[il].gate && su_host_[il].down &&
+                            su_host_[il].count == k_upload;
+        if (mir_ok) {
+            if (k_upload > 0) {
+                ck(cudaMemcpyAsync(sl.up, su_host_[il].gate, up_bytes_need, cudaMemcpyHostToDevice, cs(st_)),
                    "single-up up weights");
-            doff += up_len[r];
-        }
-        doff = 0;
-        for (int r = 0; r < 2; ++r) {
-            if (down_len[r])
-                ck(cudaMemcpyAsync((char*) sl.down + doff, L.exp_down + (size_t) upload_start[r] * L.d_bytes,
-                                   down_len[r], cudaMemcpyHostToDevice, cs(st_)),
+                ck(cudaMemcpyAsync(sl.down, su_host_[il].down, down_bytes_need, cudaMemcpyHostToDevice, cs(st_)),
                    "single-up down weights");
-            doff += down_len[r];
+            }
+        } else {
+            for (const SuRun& r : upload_runs)
+                ck(cudaMemcpyAsync((char*) sl.up + (size_t) r.dst * L.gu_bytes,
+                                   L.exp_gate + (size_t) r.e * L.gu_bytes, (size_t) r.cnt * L.gu_bytes,
+                                   cudaMemcpyHostToDevice, cs(st_)),
+                   "single-up up weights");
+            for (const SuRun& r : upload_runs)
+                ck(cudaMemcpyAsync((char*) sl.down + (size_t) r.dst * L.d_bytes,
+                                   L.exp_down + (size_t) r.e * L.d_bytes, (size_t) r.cnt * L.d_bytes,
+                                   cudaMemcpyHostToDevice, cs(st_)),
+                   "single-up down weights");
         }
         t_upload = ms_since(tu);
         sl.il = il;
@@ -14164,7 +14260,10 @@ bool Engine::single_up_prompt_gpu(Layer& L, int il, int n) {
                 if (e >= 0 && e < n_expert_) ++counts[(size_t) e];
             }
         }
-        if (!use_.empty()) {
+        // A loaded expert profile already places the cache for the typical task.  A prompt's own 2,300 routing
+        // counts would otherwise dominate that prior and re-aim the expert cache at one prompt's text; skip them
+        // when a profile is loaded (decode tokens still teach use_/recent_ through moe()).
+        if (!use_.empty() && (prior_.empty() || std::getenv("STRATA_SU_PROMPT_USE"))) {
             const size_t base_use = (size_t) il * n_expert_;
             for (int e = 0; e < n_expert_; ++e) {
                 const int c = counts[(size_t) e];
@@ -14189,18 +14288,15 @@ bool Engine::single_up_prompt_gpu(Layer& L, int il, int n) {
         t_sync += ms_since(tsy);
         h_bounds[0] = 0;
         int bi = 1;
-        if (ec_k > 0) {
-            for (int j = 0; j < ec_k; ++j) {
-                const int e = ec_e0 + j;
-                const int c = counts[(size_t) e];
-                max_rows_e = std::max(max_rows_e, c);
-                h_bounds[bi] = h_bounds[bi - 1] + c;
-                cursor[(size_t) e] = h_bounds[bi - 1];
-                ++bi;
-            }
+        for (int e : ec_ids) {
+            const int c = counts[(size_t) e];
+            max_rows_e = std::max(max_rows_e, c);
+            h_bounds[bi] = h_bounds[bi - 1] + c;
+            cursor[(size_t) e] = h_bounds[bi - 1];
+            ++bi;
         }
         for (int e = 0; e < n_expert_; ++e) {
-            if (ec_k > 0 && e >= ec_e0 && e < ec_e0 + ec_k) continue;
+            if (is_ec[(size_t) e]) continue;
             const int c = counts[(size_t) e];
             max_rows_u = std::max(max_rows_u, c);
             h_bounds[bi] = h_bounds[bi - 1] + c;
@@ -14230,8 +14326,10 @@ bool Engine::single_up_prompt_gpu(Layer& L, int il, int n) {
 
         const Clock::time_point tl = su_clock();
         const bool skip_gpu = std::getenv("STRATA_SU_SKIP_GPU") != nullptr;
+        gmark(0);
         if (!skip_gpu) {
             kernels::gemm_iq_i8_quantize(xn_ + (size_t) off * (size_t) e_in, nullptr, e_in, m, e_in, su_xq_up_, st_);
+            gmark(1);
             if (ec_k > 0 && R_e > 0) {
                 const size_t xq_bytes = (size_t) m * (size_t) e_in * 5 / 4;
                 if (xq_bytes > su_ecard_xq_bytes_ || (size_t) m * (size_t) e_out > su_ecard_down_floats_)
@@ -14246,6 +14344,7 @@ bool Engine::single_up_prompt_gpu(Layer& L, int il, int n) {
                     throw std::runtime_error("single-up prompt: the second card's experts did not launch");
             }
         }
+        gmark(2);
         // Group 0 (ecard): runs on the second card, rows [0, R_e) of the grouped order.  Group 1 (uploaded): the
         // compactly uploaded experts at sl.up / sl.down, rows [R_e, rr); bounds starts at ec_k with absolute row
         // numbers, so both halves write the same up_out/down_out row positions.
@@ -14255,27 +14354,48 @@ bool Engine::single_up_prompt_gpu(Layer& L, int il, int n) {
                                              nullptr))
                 throw std::runtime_error("single-up prompt: the uploaded up projection did not launch");
         }
+        gmark(3);
         if (!skip_gpu) relu2_clamp_rows(up_out, up_out, n_ff, (int) rr, clamp, st_);
+        gmark(4);
         if (!skip_gpu) kernels::gemm_iq_i8_quantize(up_out, nullptr, n_ff, (int64_t) rr, n_ff, su_xq_down_, st_);
+        gmark(5);
         if (!skip_gpu && k_upload > 0 && max_rows_u > 0) {
             if (!kernels::gemm_iq_i8_grouped((int) L.d_type, sl.down, L.d_bytes, e_out, n_ff, su_xq_down_,
                                              (int64_t) rr, d_bounds + ec_k, k_upload, max_rows_u, nullptr, down_out,
                                              e_out, st_, nullptr, nullptr))
                 throw std::runtime_error("single-up prompt: the uploaded down projection did not launch");
         }
+        gmark(6);
         const bool ec_active = ec_k > 0 && R_e > 0;
         if (!skip_gpu && ec_active) {
             ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) ecard_->prompt_done_event(), 0), "single-up ecard done");
+            gmark(7);
             // The second card sends only the [m][eout] per-token sums of its rows; borrow the (no longer read) down
             // input scratch to land them for the sum-add kernel.
             nemochonk_copy_host_to_dev((float*) su_xq_down_, (const float*) su_ecard_down_hdev_,
                                        (int64_t) m * e_out, st_);
+            gmark(8);
             nemochonk_moe_sum_add_ecard(down_out, d_tok_use, d_tok_w, (const float*) su_xq_down_,
                                         fo_ + (size_t) off * (size_t) e_out, m, e_used, e_out, R_e, st_);
+            gmark(9);
         }
-        if (!skip_gpu && !ec_active)
+        if (!skip_gpu && !ec_active) {
             nemochonk_moe_sum_add(down_out, d_tok_use, d_tok_w, fo_ + (size_t) off * (size_t) e_out, m, e_used,
                                   e_out, st_);
+            gmark(7);
+            gmark(8);
+            gmark(9);
+        }
+        if (gpu_trace) {
+            cudaEventSynchronize(gev[9]);
+            float gt[9] = {};
+            for (int i = 0; i < 9; ++i) cudaEventElapsedTime(&gt[i], gev[i], gev[i + 1]);
+            std::fprintf(stderr,
+                         "SUTRACE_GPU il=%d n=%d m=%d maxr_e=%d maxr_u=%d R_e=%d ec=%d q=%.3f xq=%.3f up=%.3f relu=%.3f "
+                         "qd=%.3f dn=%.3f ewait=%.3f cp=%.3f sum=%.3f\n",
+                         il, n, m, max_rows_e, max_rows_u, R_e, ec_k, gt[0], gt[1], gt[2], gt[3], gt[4], gt[5], gt[6],
+                         gt[7], gt[8]);
+        }
         t_launch += ms_since(tl);
         stats_.gpu_experts += (int64_t) rr;
     }
@@ -14290,11 +14410,19 @@ bool Engine::single_up_prompt_gpu(Layer& L, int il, int n) {
 #endif
 
 bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
+    static const bool moe_trace = [] { const char* v = std::getenv("STRATA_MOE_TRACE"); return v && v[0] == '1'; }();
+    static cudaEvent_t mt_ev0 = nullptr, mt_ev1 = nullptr;
+    if (moe_trace && !mt_ev0) { cudaEventCreate(&mt_ev0); cudaEventCreate(&mt_ev1); }
+    const Clock::time_point mt_t0 = Clock::now();
+    double mt_rsync = 0, mt_route = 0, mt_estart = 0, mt_launch = 0, mt_finish = 0;
+    int mt_cached = 0, mt_far = 0, mt_host = 0;
+    bool mt_ev = false;
     const size_t e_in = (size_t) L.exp_in_width(n_embd_);
     const size_t e_out = (size_t) L.exp_out_width(n_embd_);
     const size_t e_row = e_out;
     Clock::time_point t0 = Clock::now();
     ck(cudaEventSynchronize((cudaEvent_t) (L.single_up ? ev_router_ : ev_)), "router");
+    if (moe_trace) mt_rsync = ms_since(t0);
     {
         const double wms = ms_since(t0);
         stats_.route_wait_ms += wms;
@@ -14308,8 +14436,18 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
     }
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     if (!first && su_buffers_ready_ && n < kSuGpuMinTokens && !in_read_ && !block_pass_ && !recording_ &&
-        !prompt_lent_ && !work_lent_ && !freeze_experts_)
-        release_su_for_decode();
+        !prompt_lent_ && !work_lent_ && !freeze_experts_) {
+        static const int release_after = [] {
+            const char* v = std::getenv("STRATA_SU_RELEASE_AFTER");
+            return v && *v ? std::max(1, std::atoi(v)) : 1;
+        }();
+        if (!su_small_counted_) {
+            su_small_counted_ = true;
+            ++su_decode_seen_;
+        }
+        if (su_decode_seen_ > release_after)
+            release_su_for_decode();
+    }
     if (!first && !block_pass_ && single_up_prompt_gpu(L, il, n)) return false;
 #endif
     int ahead_j = -1;   // vram_ahead()'s layer: launch() sends its guesses
@@ -14389,7 +14527,9 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
         // A row's routing is a softmax over every expert and a search for the likeliest: 3.4 us a row of Qwen3.6's
         // 256, which on this thread was 27 us of a step's half of 8 rows.  The workers take a row each, as a prompt's
         // rows (moe_rows()); --cache-bias's scores are in one buffer, so its rows go one by one here.
+        const Clock::time_point mt_r0 = Clock::now();
         route_host_batch(L, il, at, m, /*allow_spread=*/true, ids_of_v.data(), w_of_v.data(), kMaxUsed);
+        if (moe_trace) mt_route += ms_since(mt_r0);
         const int top_cap = (opt_.route_top > 0 && opt_.gpu_route_top > 0)
                                 ? std::min(opt_.route_top, opt_.gpu_route_top)
                                 : (opt_.route_top > 0 ? opt_.route_top : opt_.gpu_route_top);
@@ -14459,9 +14599,13 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
                     const uint8_t* up = L.single_up ? m : m + L.gu_bytes;
                     host[n_host++] = {m, up, m + L.gu2(), we, t, gs, us};
                 } else {
-                    const uint8_t* gate = L.exp_gate + e * L.gu_stride;
-                    const uint8_t* up = L.single_up ? gate : L.exp_up + e * L.u_stride;
-                    host[n_host++] = {gate, up, L.exp_down + e * L.d_bytes, we, t, gs, us};
+                    const uint8_t *gate, *up, *down;
+                    if (!su_host_weights(il, (int) e, L, gate, up, down)) {
+                        gate = L.exp_gate + e * L.gu_stride;
+                        up = L.single_up ? gate : L.exp_up + e * L.u_stride;
+                        down = L.exp_down + e * L.d_bytes;
+                    }
+                    host[n_host++] = {gate, up, down, we, t, gs, us};
                 }
             }
         }
@@ -14589,7 +14733,9 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
         stats_.gpu_experts += n_cached;
 #if !defined(STRATA_GPU_METAL)
         if (n_far > 0) {   // on the second card while the first one and the CPU do theirs
+            const Clock::time_point mt_e0 = Clock::now();
             ecard_->start(L, il, h_x_ + (size_t) at * e_in, m, card2, n_far, limit, gelu_, situ_beta_, situ_lb_);
+            if (moe_trace) mt_estart += ms_since(mt_e0);
             stats_.gpu_experts += n_far;
         }
 #endif
@@ -14704,12 +14850,18 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
 
         // The next layer's router wait is what makes h_cpu_ free to write again.
         float* cpu = h_cpu_ + (size_t) at * e_out;
+        if (moe_trace) { mt_cached = n_cached; mt_far = n_far; mt_host = n_host; }
         if (n_host == 0) {
+            if (moe_trace) cudaEventRecord(mt_ev0, cs(st_));
+            const Clock::time_point mt_l0 = Clock::now();
             launch();
+            if (moe_trace) { mt_launch += ms_since(mt_l0); cudaEventRecord(mt_ev1, cs(st_)); mt_ev = true; }
             std::fill(cpu, cpu + (size_t) m * e_out, 0.f);
 #if !defined(STRATA_GPU_METAL)
             if (n_far > 0) {   // the second card's sums take the CPU's place in moe_add()
+                const Clock::time_point mt_f0 = Clock::now();
                 ecard_->finish_into(cpu);
+                if (moe_trace) mt_finish += ms_since(mt_f0);
                 any_host = true;
             }
 #endif
@@ -14769,7 +14921,11 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
         }
         if (aside) aside_->finish();
 #if !defined(STRATA_GPU_METAL)
-        if (n_far > 0) ecard_->finish_into(cpu);
+        if (n_far > 0) {
+            const Clock::time_point mt_f0 = Clock::now();
+            ecard_->finish_into(cpu);
+            if (moe_trace) mt_finish += ms_since(mt_f0);
+        }
 #endif
         pool_reads_.clear();
         stats_.cpu_ms += ms_since(t0);
@@ -14777,6 +14933,15 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
     for (int h = 0; read; ++h, read >>= 1)
         if (read & 1u) ck(cudaEventRecord((cudaEvent_t) ahead_[h].read, cs(st_)), "upload ahead");
     moe_add_width_ = L.exp_out_width(n_embd_);
+    if (moe_trace && n <= 4) {
+        float mt_gpu = 0.f;
+        if (mt_ev) { cudaEventSynchronize(mt_ev1); cudaEventElapsedTime(&mt_gpu, mt_ev0, mt_ev1); }
+        std::fprintf(stderr,
+                     "MOETRACE il=%d n=%d cached=%d far=%d host=%d rsync=%.3f route=%.3f estart=%.3f elaunch=%.3f "
+                     "gpu_launch=%.3f efinish=%.3f total=%.3f\n",
+                     il, n, mt_cached, mt_far, mt_host, mt_rsync, mt_route, mt_estart, mt_launch, mt_gpu, mt_finish,
+                     ms_since(mt_t0));
+    }
     return any_host;
 }
 
@@ -16023,9 +16188,15 @@ void Engine::metal_bell_serve_range(int start_slot, int end_slot) {
                     const float us = L.h_s_up.empty() ? 1.f : L.h_s_up[e];
                     if (const uint8_t* m = mirror(il, (int) e))
                         host[n_ok] = {m, m + L.gu_bytes, m + L.gu2(), w, row, gs, us};
-                    else
-                        host[n_ok] = {L.exp_gate + e * L.gu_stride, L.exp_up + e * L.u_stride,
-                                      L.exp_down + e * L.d_bytes, w, row, gs, us};
+                    else {
+                        const uint8_t *gate, *up, *down;
+                        if (!su_host_weights(il, (int) e, L, gate, up, down)) {
+                            gate = L.exp_gate + e * L.gu_stride;
+                            up = L.exp_up + e * L.u_stride;
+                            down = L.exp_down + e * L.d_bytes;
+                        }
+                        host[n_ok] = {gate, up, down, w, row, gs, us};
+                    }
                     if (cold_lut_active() && attach_cold_lut(il, (int) e, host[n_ok])) ++stats_.tmac_cpu_experts;
                     ++n_ok;
                 }
@@ -24889,6 +25060,9 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         InReadGuard(const InReadGuard&) = delete;
         InReadGuard& operator=(const InReadGuard&) = delete;
     } in_read_guard(in_read_), in_co_read_guard(in_co_read_, n_co > 0);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    su_decode_seen_ = 0;
+#endif
     const int lead = bound_;
     int all = n;   // the rows of the read and its co-reads
     for (int j = 0; j < n_co; ++j) {
@@ -25167,10 +25341,6 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     float* const r0 = r_;
     const int64_t pos0 = pos_;
     const bool host = n_packs > 2;
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
-    if (host && single_up_arch && !next_ && !split_ && n_co == 0 && all >= kSuGpuMinTokens)
-        (void) su_ensure_buffers();
-#endif
     if (host && (!h_res_buf_.ptr || h_res_buf_.rows < all))
         alloc_h_res(all, r_bytes);
     float* d_res = nullptr;
@@ -25182,33 +25352,45 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         size_t fb = 0, tb = 0;
         (void) cudaMemGetInfo(&fb, &tb);
         if (su_trace_on())
-            std::fprintf(stderr, "SUTRACE_DEVRES check all=%d bytes=%.1fMiB free=%.1fMiB pinned=%d\n", all,
-                         double(res_bytes) / 1048576.0, double(fb) / 1048576.0, (int) h_res_buf_.pinned);
-        if (fb >= res_bytes + (8ull << 20)) {
-            try {
-                d_res = (float*) dmalloc(res_bytes, "prompt residual rows");
-                dev_res = !std::getenv("STRATA_DEVRES_DUMMY");
-            } catch (const std::exception& e) {
-                if (su_trace_on()) std::fprintf(stderr, "SUTRACE_DEVRES alloc failed: %s\n", e.what());
-                (void) cudaGetLastError();
-                d_res = nullptr;
+            std::fprintf(stderr, "SUTRACE_DEVRES check all=%d bytes=%.1fMiB free=%.1fMiB pinned=%d have=%d\n", all,
+                         double(res_bytes) / 1048576.0, double(fb) / 1048576.0, (int) h_res_buf_.pinned,
+                         (int) (dev_res_ != nullptr));
+        if (!dev_res_ || dev_res_bytes_ < res_bytes) {
+            if (fb < res_bytes + (16ull << 20) && arena_.mapped > 0) {
+                try {
+                    shrink_cache(std::max<size_t>(1, arena_.mapped));
+                } catch (...) {
+                }
+                (void) cudaMemGetInfo(&fb, &tb);
             }
-        } else {
-            (void) cudaGetLastError();
+            if (fb >= res_bytes + (8ull << 20)) {
+                if (dev_res_) {
+                    ck(cudaStreamSynchronize(cs(st_)), "prompt residual rows");
+                    dfree(dev_res_);
+                    dev_res_ = nullptr;
+                    dev_res_bytes_ = 0;
+                }
+                try {
+                    dev_res_ = (float*) dmalloc(res_bytes, "prompt residual rows");
+                    dev_res_bytes_ = res_bytes;
+                } catch (const std::exception& e) {
+                    if (su_trace_on()) std::fprintf(stderr, "SUTRACE_DEVRES alloc failed: %s\n", e.what());
+                    (void) cudaGetLastError();
+                    dev_res_ = nullptr;
+                    dev_res_bytes_ = 0;
+                }
+            }
+        }
+        if (dev_res_ && dev_res_bytes_ >= res_bytes && !std::getenv("STRATA_DEVRES_DUMMY")) {
+            d_res = dev_res_;
+            dev_res = true;
         }
         if (su_trace_on()) std::fprintf(stderr, "SUTRACE_DEVRES enabled=%d\n", (int) dev_res);
     }
+    if (host && single_up_arch && !next_ && !split_ && n_co == 0 && all >= kSuGpuMinTokens) {
+        (void) su_ensure_buffers();
+    }
 #endif
-    std::unique_ptr<float, std::function<void(float*)>> d_res_guard(
-        nullptr, [this](float* p) {
-            if (!p) return;
-            try {
-                ck(cudaStreamSynchronize(cs(st_)), "prompt residual rows");
-            } catch (...) {
-            }
-            dfree(p);
-        });
-    if (dev_res) d_res_guard.reset(d_res);
 #if defined(STRATA_GPU_METAL)
     // A pinned residual buffer can be read and written directly by every layer on UMA.
     float* const d_h_res = host && (metal_zero_copy_res_ || opt_.moe_agg) && h_res_buf_.pinned

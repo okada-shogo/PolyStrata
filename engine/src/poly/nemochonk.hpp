@@ -25,10 +25,12 @@ public:
 protected:
     void load_geometry() override;
     void load_layer(int il) override;
+    void prepare_lm_head() override;
     void begin_pass() override;
     size_t recurrent_floats() const override;
     void alloc_caches() override;
     void assign_scratch() override;
+    float* prompt_moe_workspace(size_t* floats) override;
     int widest() const override;
     int streams() const override { return hyper_ > 0 ? hyper_ : 1; }
     void layer_head(Layer& L, int il, int n) override;
@@ -117,6 +119,8 @@ private:
     float* idx_score_ = nullptr;
     size_t idx_ws_cap_ = 0;
     float* attn_split_ = nullptr;   ///< partial online-softmax states of the split-key decode attention path
+    float* moe_ws_base_ = nullptr;  ///< scratch region free during Engine::moe (single-up prompt activation workspace)
+    size_t moe_ws_floats_ = 0;
 };
 
 }  // namespace strata::poly

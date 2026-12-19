@@ -6,6 +6,7 @@
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <mma.h>
 
 #include <cmath>
 #include <cstdio>
@@ -811,6 +812,310 @@ __global__ void nemochonk_attend_merge_kernel(const float* __restrict__ scratch,
     }
 }
 
+// Tensor-core causal attention for prompt batches (dim 256, 16 query heads, one KV head): two query tokens a block,
+// 8 warps, WMMA fp16 multiply with fp32 accumulation, two passes over the keys (pass 1 finds each head's max score,
+// pass 2 recomputes scores, forms P = exp(s - max) in fp16, accumulates P * V into output fragments across key tiles
+// and sums l; final O / l).  Avoids the online-softmax accumulator rescaling of the warp kernel by knowing the
+// global max first; shared K/V tiles are shared by both tokens.  Selected-key calls keep the warp kernel.
+struct NemochonkAttnTfShared {
+    __half q[2][16][256];        // 16384 B
+    __half kv[32][256];          // 16384 B: K then V of the current 32-key tile
+    float part[2][2][16][32];    // 8192 B: K-split partial scores [token][half][head][key]
+    __half ph[2][16][32];        // 2048 B: exp(s - max) as half for P * V
+    float sm[2][16];             // running max per (token, head)
+    float sl[2][16];             // running sum of exp(s - max) per (token, head)
+};
+
+__device__ __forceinline__ float attn_warp_max(float v) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+    return v;
+}
+
+__device__ __forceinline__ float attn_warp_sum(float v) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    return v;
+}
+
+__device__ __forceinline__ void attn_load_kv_tile(__half (*kv)[256], const uint16_t* cache, int tile0, int lim,
+                                                  int tid) {
+    // 32 keys x 256 halves = 4096 half2; 256 threads copy 16 half2 each (coalesced), clamping the last partial tile.
+    const int maxkey = lim - 1;
+    for (int e = tid; e < 4096; e += 256) {
+        const int kk = e >> 7;               // 0..31
+        const int d2 = (e & 127) * 2;        // halves offset
+        const int key = tile0 + kk < lim ? tile0 + kk : maxkey;
+        const uint16_t* src = cache + (size_t) key * 256 + d2;
+        *reinterpret_cast<__half2*>(&kv[kk][d2]) = *reinterpret_cast<const __half2*>(src);
+    }
+}
+
+__global__ void __launch_bounds__(256) nemochonk_attend_tf_kernel(
+    const float* __restrict__ q, const uint16_t* __restrict__ kc, const uint16_t* __restrict__ vc, int rows, int64_t pos,
+    float* __restrict__ out, float scale) {
+    using namespace nvcuda;
+    __shared__ NemochonkAttnTfShared sh;
+    const int t0 = blockIdx.x * 2;
+    const int t1 = t0 + 1;
+    const bool active1 = t1 < rows;
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5, lane = tid & 31;
+    const int lim0 = pos + t0 + 1;
+    const int lim1 = pos + (active1 ? t1 : t0) + 1;
+    const int lims[2] = {lim0, lim1};
+    // Load Q for both tokens as half (rows: head 0..15, dim 0..255).
+    for (int tok = 0; tok < 2; ++tok) {
+        const int t = tok == 0 ? t0 : (active1 ? t1 : t0);
+        for (int i = tid; i < 16 * 256; i += 256) {
+            const int h = i >> 8, d = i & 255;
+            const float v = tok == 0 || active1 ? q[((size_t) t * 16 + h) * 256 + d] : 0.f;
+            sh.q[tok][h][d] = __float2half(v);
+        }
+    }
+    for (int i = tid; i < 2 * 16; i += 256) {
+        sh.sm[i >> 4][i & 15] = -INFINITY;
+        sh.sl[i >> 4][i & 15] = 0.f;
+    }
+    __syncthreads();
+
+    // QK partials for one 32-key tile: warp w -> token w>>2, key half (w>>1)&1, K-dim half w&1.
+    const int qk_tok = wid >> 2, qk_kt = (wid >> 1) & 1, qk_kh = wid & 1;
+    wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> aq;
+    wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> bk;
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> sacc;
+    auto compute_qk = [&]() {
+        wmma::fill_fragment(sacc, 0.f);
+#pragma unroll
+        for (int ks = 0; ks < 8; ++ks) {
+            const int kdim = qk_kh * 128 + ks * 16;
+            wmma::load_matrix_sync(aq, &sh.q[qk_tok][0][kdim], 256);
+            wmma::load_matrix_sync(bk, &sh.kv[qk_kt * 16][kdim], 256);
+            wmma::mma_sync(sacc, aq, bk, sacc);
+        }
+        wmma::store_matrix_sync(&sh.part[qk_tok][qk_kh][0][qk_kt * 16], sacc, 32, wmma::mem_row_major);
+    };
+
+    // Pass 1: per-head max score over all causal keys.
+    for (int tile0 = 0; tile0 < lim1; tile0 += 32) {
+        attn_load_kv_tile(sh.kv, kc, tile0, lim1, tid);
+        __syncthreads();
+        compute_qk();
+        __syncthreads();
+        // 8 warps x 4 (token, head) rows; lane l holds key tile0 + l.
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int row = wid * 4 + i;
+            const int tok = row >> 4, h = row & 15;
+            const int j = tile0 + lane;
+            float s = 0.f;
+            if (j < lims[tok]) s = (sh.part[tok][0][h][lane] + sh.part[tok][1][h][lane]) * scale;
+            else s = -INFINITY;
+            const float tm = attn_warp_max(s);
+            if (lane == 0 && tm > sh.sm[tok][h]) sh.sm[tok][h] = tm;
+        }
+        __syncthreads();
+    }
+
+    // Pass 2: scores -> P (half), row sum l, and output fragments accum P * V.
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> oacc[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) wmma::fill_fragment(oacc[i], 0.f);
+    const int pv_tok = wid >> 2;
+    const int pv_dt0 = (wid & 3) * 4;
+    wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> ap;
+    wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> bv;
+    for (int tile0 = 0; tile0 < lim1; tile0 += 32) {
+        attn_load_kv_tile(sh.kv, kc, tile0, lim1, tid);
+        __syncthreads();
+        compute_qk();
+        __syncthreads();
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int row = wid * 4 + i;
+            const int tok = row >> 4, h = row & 15;
+            const int j = tile0 + lane;
+            float p = 0.f;
+            if (j < lims[tok]) {
+                const float s = (sh.part[tok][0][h][lane] + sh.part[tok][1][h][lane]) * scale;
+                p = expf(s - sh.sm[tok][h]);
+            }
+            sh.ph[tok][h][lane] = __float2half(p);
+            const float ls = attn_warp_sum(p);
+            if (lane == 0) sh.sl[tok][h] += ls;
+        }
+        __syncthreads();
+        attn_load_kv_tile(sh.kv, vc, tile0, lim1, tid);
+        __syncthreads();
+        // Output fragments: warp's token x four 16-dim tiles, two 16-key k-steps of this 32-key supertile.
+#pragma unroll
+        for (int ks = 0; ks < 2; ++ks) {
+            wmma::load_matrix_sync(ap, &sh.ph[pv_tok][0][ks * 16], 32);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int dt = pv_dt0 + i;
+                wmma::load_matrix_sync(bv, &sh.kv[ks * 16][dt * 16], 256);
+                wmma::mma_sync(oacc[i], ap, bv, oacc[i]);
+            }
+        }
+        __syncthreads();
+    }
+    // Store output fragments over the (no longer needed) shared buffers, then scale each head row by 1 / l.
+    float* const obuf = reinterpret_cast<float*>(&sh);
+    __syncthreads();
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int dt = pv_dt0 + i;
+        wmma::store_matrix_sync(obuf + (size_t) pv_tok * 16 * 256 + dt * 16, oacc[i], 256, wmma::mem_row_major);
+    }
+    __syncthreads();
+    const int ntok = active1 ? 2 : 1;
+    for (int idx = tid; idx < ntok * 16 * 256; idx += 256) {
+        const int tok = idx / (16 * 256);
+        const int rem = idx - tok * 16 * 256;
+        const int h = rem >> 8, d = rem & 255;
+        const float inv = sh.sl[tok][h] > 0.f ? 1.0f / sh.sl[tok][h] : 0.f;
+        out[((size_t) (tok == 0 ? t0 : t1) * 16 + h) * 256 + d] = obuf[idx] * inv;
+    }
+}
+
+// Tensor-core attention for one query token with a possible per-token key list (selected keys or causal): 8 warps,
+// 32-key supertiles, QK split four ways over the K dimension (two key tiles of 16 keys x four 64-dim slices fill all
+// warps), then softmax and P * V into two 16-dim output tiles a warp.  Shared memory fits two blocks a multiprocessor.
+struct NemochonkAttnSelShared {
+    __half q[16][256];            // 8192 B
+    __half kv[32][256];           // 16384 B: K then V of the current 32-key tile
+    float part[4][16][32];        // 8192 B: K-quarter partial scores [quarter][head][key]
+    __half ph[16][32];            // 1024 B
+    float sm[16];                 // 64 B
+    float sl[16];                 // 64 B
+};
+
+__global__ void __launch_bounds__(256) nemochonk_attend_tf_sel_kernel(
+    const float* __restrict__ q, const uint16_t* __restrict__ kc, const uint16_t* __restrict__ vc,
+    const int32_t* __restrict__ sel, const int32_t* __restrict__ sel_n, int sel_stride, int64_t pos, int rows,
+    float* __restrict__ out, float scale) {
+    using namespace nvcuda;
+    __shared__ NemochonkAttnSelShared sh;
+    const int t = blockIdx.x;
+    if (t >= rows) return;
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5, lane = tid & 31;
+    const int ns = sel ? sel_n[t] : 0;
+    const bool use_sel = sel && ns > 0;
+    const int nkeys = use_sel ? ns : (int) (pos + t + 1);
+    const int32_t* const srow = use_sel ? sel + (size_t) t * sel_stride : nullptr;
+    auto key_at = [&](int j) { return srow ? srow[j] : j; };
+    for (int i = tid; i < 16 * 256; i += 256) {
+        const int h = i >> 8, d = i & 255;
+        sh.q[h][d] = __float2half(q[((size_t) t * 16 + h) * 256 + d]);
+    }
+    if (tid < 16) {
+        sh.sm[tid] = -INFINITY;
+        sh.sl[tid] = 0.f;
+    }
+    __syncthreads();
+    const int qk_kt = wid >> 2, qk_kq = wid & 3;
+    wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> aq;
+    wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> bk;
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> sacc;
+    auto load_tile = [&](const uint16_t* cache, int tile0) {
+        const int maxkey = nkeys - 1;
+        for (int e = tid; e < 4096; e += 256) {
+            const int kk = e >> 7, d2 = (e & 127) * 2;
+            const int j = tile0 + kk;
+            const int key = key_at(j < nkeys ? j : maxkey);
+            const uint16_t* src = cache + (size_t) key * 256 + d2;
+            *reinterpret_cast<__half2*>(&sh.kv[kk][d2]) = *reinterpret_cast<const __half2*>(src);
+        }
+    };
+    auto compute_qk = [&]() {
+        wmma::fill_fragment(sacc, 0.f);
+#pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+            const int kdim = qk_kq * 64 + ks * 16;
+            wmma::load_matrix_sync(aq, &sh.q[0][kdim], 256);
+            wmma::load_matrix_sync(bk, &sh.kv[qk_kt * 16][kdim], 256);
+            wmma::mma_sync(sacc, aq, bk, sacc);
+        }
+        wmma::store_matrix_sync(&sh.part[qk_kq][0][qk_kt * 16], sacc, 32, wmma::mem_row_major);
+    };
+    // Pass 1: per-head max.
+    for (int tile0 = 0; tile0 < nkeys; tile0 += 32) {
+        load_tile(kc, tile0);
+        __syncthreads();
+        compute_qk();
+        __syncthreads();
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int h = wid * 2 + i;
+            const int j = tile0 + lane;
+            float s = -INFINITY;
+            if (j < nkeys) {
+                s = sh.part[0][h][lane] + sh.part[1][h][lane] + sh.part[2][h][lane] + sh.part[3][h][lane];
+                s *= scale;
+            }
+            const float tm = attn_warp_max(s);
+            if (lane == 0 && tm > sh.sm[h]) sh.sm[h] = tm;
+        }
+        __syncthreads();
+    }
+    // Pass 2: P = exp(s - max), row sums and P * V.
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> oacc[2];
+#pragma unroll
+    for (int i = 0; i < 2; ++i) wmma::fill_fragment(oacc[i], 0.f);
+    const int dt0 = wid * 2;
+    wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> ap;
+    wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> bv;
+    for (int tile0 = 0; tile0 < nkeys; tile0 += 32) {
+        load_tile(kc, tile0);
+        __syncthreads();
+        compute_qk();
+        __syncthreads();
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int h = wid * 2 + i;
+            const int j = tile0 + lane;
+            float p = 0.f;
+            if (j < nkeys) {
+                const float s = (sh.part[0][h][lane] + sh.part[1][h][lane] + sh.part[2][h][lane] +
+                                 sh.part[3][h][lane]) * scale;
+                p = expf(s - sh.sm[h]);
+            }
+            sh.ph[h][lane] = __float2half(p);
+            const float ls = attn_warp_sum(p);
+            if (lane == 0) sh.sl[h] += ls;
+        }
+        __syncthreads();
+        load_tile(vc, tile0);
+        __syncthreads();
+#pragma unroll
+        for (int ks = 0; ks < 2; ++ks) {
+            wmma::load_matrix_sync(ap, &sh.ph[0][ks * 16], 32);
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                const int dt = dt0 + i;
+                wmma::load_matrix_sync(bv, &sh.kv[ks * 16][dt * 16], 256);
+                wmma::mma_sync(oacc[i], ap, bv, oacc[i]);
+            }
+        }
+        __syncthreads();
+    }
+    float* const obuf = reinterpret_cast<float*>(&sh);
+    __syncthreads();
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int dt = dt0 + i;
+        wmma::store_matrix_sync(obuf + dt * 16, oacc[i], 256, wmma::mem_row_major);
+    }
+    __syncthreads();
+    for (int idx = tid; idx < 16 * 256; idx += 256) {
+        const int h = idx >> 8, d = idx & 255;
+        const float inv = sh.sl[h] > 0.f ? 1.0f / sh.sl[h] : 0.f;
+        out[((size_t) t * 16 + h) * 256 + d] = obuf[idx] * inv;
+    }
+}
+
 // ---------------------------------------------------------------- indexer top-k selection
 
 __device__ __forceinline__ uint32_t ordered_key(float f) {
@@ -938,35 +1243,47 @@ __global__ void idx_select_rows_kernel(const float* __restrict__ q_rows, const f
 
     const float* const qr = q_rows + (size_t) r * (size_t) heads * (size_t) dim;
     const float* const wr = w_rows + (size_t) r * (size_t) heads;
-    float qreg[4][4], wreg[4];
+    // Two 16-lane groups a warp: group g covers heads g and 2+g with 8 dims a lane, so one xor-shuffle loop
+    // reduces both groups' dots at once (9 shuffles a key instead of 20 for four separate warp reductions).
+    const int grp = lane >> 4, sl = lane & 15;
+    const int qh_sel[2] = {grp, grp + 2};
+    float qreg[2][8], wreg[2];
 #pragma unroll
-    for (int h = 0; h < 4; ++h) {
+    for (int gg = 0; gg < 2; ++gg) {
+        const int h = qh_sel[gg];
         if (h < heads) {
-            wreg[h] = wr[h] * wscale;
-            const float* const qh = qr + (size_t) h * (size_t) dim + lane * 4;
-            qreg[h][0] = qh[0]; qreg[h][1] = qh[1]; qreg[h][2] = qh[2]; qreg[h][3] = qh[3];
+            wreg[gg] = wr[h] * wscale;
+            const float* const qh = qr + (size_t) h * (size_t) dim + sl * 8;
+#pragma unroll
+            for (int q = 0; q < 8; ++q) qreg[gg][q] = qh[q];
         } else {
-            wreg[h] = 0.f;
-            qreg[h][0] = qreg[h][1] = qreg[h][2] = qreg[h][3] = 0.f;
+            wreg[gg] = 0.f;
+#pragma unroll
+            for (int q = 0; q < 8; ++q) qreg[gg][q] = 0.f;
         }
     }
     for (int base = 0; base < nkeys; base += 8) {
         const int j = base + wid;
         if (j < nkeys) {
-            const uint16_t* const krow = kc + (size_t) j * (size_t) dim + lane * 4;
-            const __half2 h0 = *reinterpret_cast<const __half2*>(krow);
-            const __half2 h1 = *reinterpret_cast<const __half2*>(krow + 2);
-            const float2 f0 = __half22float2(h0), f1 = __half22float2(h1);
-            const float kf[4] = {f0.x, f0.y, f1.x, f1.y};
+            const uint16_t* const krow = kc + (size_t) j * (size_t) dim + sl * 8;
+            float kf[8];
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const float2 f = __half22float2(*reinterpret_cast<const __half2*>(krow + q * 2));
+                kf[2 * q] = f.x;
+                kf[2 * q + 1] = f.y;
+            }
             float total = 0.f;
 #pragma unroll
-            for (int h = 0; h < 4; ++h) {
-                if (h < heads) {
-                    float d = qreg[h][0] * kf[0] + qreg[h][1] * kf[1] + qreg[h][2] * kf[2] + qreg[h][3] * kf[3];
-                    d = warp_sum(d);
-                    total += fmaxf(d, 0.f) * wreg[h];
-                }
+            for (int gg = 0; gg < 2; ++gg) {
+                float d = 0.f;
+#pragma unroll
+                for (int q = 0; q < 8; ++q) d += qreg[gg][q] * kf[q];
+#pragma unroll
+                for (int o = 1; o < 16; o <<= 1) d += __shfl_xor_sync(0xffffffffu, d, o);
+                total += fmaxf(d, 0.f) * wreg[gg];
             }
+            total += __shfl_xor_sync(0xffffffffu, total, 16);
             if (lane == 0) sc[j] = total;
         }
     }
@@ -1191,10 +1508,26 @@ void gdp_layer(const float* q_proj, const float* k_proj, const float* v_proj, co
 
 void nemochonk_attend(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, const int32_t* sel,
                       const int32_t* sel_n, int sel_stride, int64_t pos, int rows, float* out, int dim, int n_head,
-                      float scale, void* stream, float* split_scratch, size_t split_floats) {
+                      float scale, void* stream, float* split_scratch, size_t split_floats, bool sel_active) {
     if (rows <= 0) return;
     if (dim % 32 != 0 || dim > 256 || n_head % 2 != 0 || n_head > 16)
         throw std::invalid_argument("nemochonk_attend: dim must be a multiple of 32 up to 256 and heads even up to 16");
+    static const bool tf_on = [] {
+        const char* v = std::getenv("STRATA_ATTN_TF");
+        return !(v && v[0] == '0');
+    }();
+    if (tf_on && rows > 8 && dim == 256 && n_head == 16) {
+        if (!sel_active) {
+            nemochonk_attend_tf_kernel<<<(rows + 1) / 2, 256, 0, cs(stream)>>>(q, k_cache, v_cache, rows, pos, out,
+                                                                               scale);
+            ck("nemochonk_attend_tf");
+        } else {
+            nemochonk_attend_tf_sel_kernel<<<rows, 256, 0, cs(stream)>>>(q, k_cache, v_cache, sel, sel_n, sel_stride,
+                                                                         pos, rows, out, scale);
+            ck("nemochonk_attend_tf_sel");
+        }
+        return;
+    }
     const int64_t ctx = pos + rows;
     int splits = 1;
     static const bool split_on = [] {

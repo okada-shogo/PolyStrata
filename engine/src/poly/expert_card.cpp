@@ -107,25 +107,20 @@ bool ExpertCard::put(const Layer& L, int il, int e, size_t slot_bytes) {
 void ExpertCard::build_prompt_index() {
     p_e0_.assign((size_t) n_layer_, 0);
     p_cnt_.assign((size_t) n_layer_, 0);
+    p_ids_.assign((size_t) n_layer_, {});
     p_at_.assign((size_t) n_layer_, nullptr);
     OnDevice on(device_);
     for (int il = 0; il < n_layer_; ++il) {
-        int first = -1, cnt = 0, prev = -2;
-        bool contig = true;
+        std::vector<int> ids;
         for (int e = 0; e < n_expert_; ++e) {
             const uint8_t* const s = slots_[(size_t) il * (size_t) n_expert_ + (size_t) e];
-            if (!s) continue;
-            if (first < 0)
-                first = e;
-            else if (e != prev + 1)
-                contig = false;
-            prev = e;
-            ++cnt;
+            if (s) ids.push_back(e);
         }
-        if (cnt == 0 || !contig || !arena_) continue;
+        if (ids.empty() || !arena_) continue;
+        const int cnt = (int) ids.size();
         std::vector<int64_t> off((size_t) cnt);
         for (int j = 0; j < cnt; ++j)
-            off[(size_t) j] = (int64_t) (slots_[(size_t) il * (size_t) n_expert_ + (size_t) (first + j)] - arena_);
+            off[(size_t) j] = (int64_t) (slots_[(size_t) il * (size_t) n_expert_ + (size_t) ids[(size_t) j]] - arena_);
         int64_t* d = nullptr;
         if (cudaMalloc((void**) &d, (size_t) cnt * sizeof(int64_t)) != cudaSuccess) {
             (void) cudaGetLastError();
@@ -137,8 +132,9 @@ void ExpertCard::build_prompt_index() {
             continue;
         }
         p_at_[(size_t) il] = d;
-        p_e0_[(size_t) il] = first;
+        p_e0_[(size_t) il] = ids[0];
         p_cnt_[(size_t) il] = cnt;
+        p_ids_[(size_t) il] = std::move(ids);
     }
 }
 
