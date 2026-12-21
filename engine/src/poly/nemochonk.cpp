@@ -109,7 +109,10 @@ void Nemochonk::load_geometry() {
         throw std::runtime_error("NemoChonk MTP / external draft models are not supported yet");
 
     // Normalise the options this implementation runs on.  Unsupported paths stay unreachable.
-    if (opt_.prompt_int8 != 0) kernels::gemm_iq_i8_turing(true);   // Turing sm_75 single-up needs the m8n8k16 i8 MMA
+    if (opt_.prompt_int8 != 0) {
+        kernels::gemm_iq_i8_turing(true);   // Turing sm_75 single-up needs the m8n8k16 i8 MMA
+        kernels::gemm_iq_i8_allow(39, true);   // MXFP4 experts (the native-precision UD-Q4_K_XL GGUF)
+    }
     opt_.kv_format = KvFmt::kFp16;
     opt_.kv_resident = 0;
     opt_.kv_block_cache = 0;

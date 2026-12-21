@@ -9476,8 +9476,12 @@ void Engine::load(const Options& o) {
 
     // the token table stays in the file, a row a token, and embed() reads a row in whatever type it has
     const TensorInfo* te = gg_->find("token_embd.weight");
-    if (!te || te->shape.size() != 2 || (int64_t) te->shape[0] != n_embd_ || (int64_t) te->shape[1] != n_vocab_ ||
-        type_block_values(te->type) <= 0 || n_embd_ % type_block_values(te->type) != 0 ||
+    bool te_shape_ok = te && te->shape.size() >= 2 && (int64_t) te->shape[0] == n_embd_ &&
+                       (int64_t) te->shape[1] == n_vocab_;
+    if (te_shape_ok)
+        for (size_t i = 2; i < te->shape.size(); ++i)
+            if (te->shape[i] != 1) te_shape_ok = false;
+    if (!te_shape_ok || type_block_values(te->type) <= 0 || n_embd_ % type_block_values(te->type) != 0 ||
         (te->type != kTypeF32 && !type_converts(te->type)))
         throw std::runtime_error("token_embd.weight must be [" + std::to_string(n_embd_) + ", " +
                                  std::to_string(n_vocab_) + "] in a type this engine converts to floats, it is " +
