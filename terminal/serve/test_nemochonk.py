@@ -378,6 +378,68 @@ class ServiceWiring(unittest.TestCase):
         self.assertTrue(tok.decode(self.svc.engine.calls[1]["ids"]).endswith(force))
 
 
+class AlwaysThinking(unittest.TestCase):
+    """NemoChonk has no thinking-off mode: low still opens [THINK].  A client's disable_thinking request is mapped
+    to low, but the server must still treat the reply as thinking so answer_room closes it before max_tokens."""
+
+    class Engine(MockEngine):
+        def __init__(self, tok):
+            super().__init__(tok, "", max_context=32768)
+            self.prompts = []
+
+        def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+            self.prompts.append(list(ids))
+            prompt = self.tok.decode(ids)
+            text = "Final answer: 4" if prompt.endswith(THINK_END) else THINK + "thinking " * 1000
+            for t in (self.tok.encode(text, parse_special=True) + self.tok.encode(EOS, parse_special=True))[:max_new]:
+                if cancel.is_set():
+                    return
+                yield t
+
+    def setUp(self):
+        self.addCleanup(frontend.use_family, None)
+        self.tok = NemoTokens()
+        self.eng = self.Engine(self.tok)
+        self.svc = Service(self.eng, self.tok, ChatTemplate(FULL_TEMPLATE))
+        self.chat = [{"role": "user", "content": "2+2?"}]
+
+    def reply(self, max_tokens):
+        ids, thinking, max_new = self.svc.prepare(self.chat, None, {"enable_thinking": False}, max_tokens)
+        self.assertTrue(thinking)
+        done = None
+        evs = []
+        for kind, x in self.svc.run(ids, thinking, None, max_new, {}, threading.Event()):
+            if kind == "event":
+                evs.append(x)
+            elif kind == "done":
+                done = x
+        return said(evs, "reasoning"), said(evs, "content"), done
+
+    def test_disable_thinking_request_is_still_treated_as_thinking(self):
+        ids, thinking, max_new = self.svc.prepare(self.chat, None, {"enable_thinking": False}, 128)
+        self.assertTrue(thinking)
+        self.assertEqual(max_new, 128)
+        self.assertIn('[MODEL_SETTINGS]{"reasoning_effort": "low"}[/MODEL_SETTINGS]', self.tok.decode(ids))
+
+    def test_short_task_cap_gets_answer_room_and_the_short_wrap(self):
+        reasoning, content, done = self.reply(64)
+        self.assertEqual(content, "Final answer: 4")
+        self.assertEqual(done["finish"], "stop")
+        # A second pass continues from the prefix with NemoChonk's own [/THINK] token (not the 16-token English wrap).
+        self.assertEqual(len(self.eng.prompts), 2)
+        self.assertTrue(self.tok.decode(self.eng.prompts[1]).endswith(THINK_END))
+        self.assertLess(len(self.eng.prompts[1]) - len(self.eng.prompts[0]), 40)
+
+    def test_template_cap_48_is_left_to_the_client_retry(self):
+        reasoning, content, done = self.reply(48)
+        self.assertEqual(content, "")
+        self.assertEqual(done["finish"], "length")
+        self.assertEqual(len(self.eng.prompts), 1)
+        reasoning, content, done = self.reply(48 + 1024)
+        self.assertEqual(content, "Final answer: 4")
+        self.assertEqual(done["finish"], "stop")
+
+
 class TemplateSelection(unittest.TestCase):
     def test_a_short_embedded_template_selects_the_bundled_full_template(self):
         tok = NemoTokens()

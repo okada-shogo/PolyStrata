@@ -8231,6 +8231,12 @@ class Service:
         import serve.frontend as _frontend
         _frontend.use_family(family)
 
+    def always_thinks(self) -> bool:
+        """Whether the model family has no thinking-off mode: NemoChonk's template has only low/high/max, and low
+        still opens a [THINK] block.  The server must treat those requests as thinking even when a client sends the
+        generic disable_thinking request, or answer_room and reasoning budgets never close the thinking in time."""
+        return getattr(self, "call_format", None) == "nemochonk" or getattr(self, "family", None) == "nemochonk"
+
     _force_text = None
 
     def force_text(self, force):
@@ -11126,8 +11132,9 @@ class Service:
             encoded_ids = ids
             if raw_bps and len(messages) < len(pre_drop_messages):
                 raw_bps = self._shift_breakpoints_after_drop(raw_bps, pre_drop_messages, messages)
-        thinking_on = (kwargs.get("enable_thinking", True) is not False
-                       and str(kwargs.get("reasoning_effort") or "").strip().lower() not in ("off", "none"))
+        thinking_on = (self.always_thinks()
+                       or (kwargs.get("enable_thinking", True) is not False
+                           and str(kwargs.get("reasoning_effort") or "").strip().lower() not in ("off", "none")))
         if force and not thinking_on:
             # (Inkling 2: the forced call is the reply's block, in place of the text block render_prompt() opened)
             if self.text_open_ids and ids[-len(self.text_open_ids):] == self.text_open_ids:
@@ -12354,8 +12361,11 @@ class Service:
         # had 416 tokens left in a full 32K context, thought through all of them and gave no answer.
         ctx = self.engine.max_context or getattr(self.engine, "known_ctx", 0)
         by_context = bool(max_new) and ctx > 0 and max_new >= ctx - CTX_SLACK - len(ids)
+        # A model with no thinking-off mode (NemoChonk low still thinks) needs answer room even for the short
+        # task budgets (64-384 tokens); otherwise every small reply is cut off inside the [THINK] block.
+        min_cap = min(ANSWER_ROOM_MIN_CAP, 64) if self.always_thinks() else ANSWER_ROOM_MIN_CAP
         if (thinking and not budget and self.answer_room and max_new
-                and (max_new >= ANSWER_ROOM_MIN_CAP or by_context)):
+                and (max_new >= min_cap or by_context)):
             # 0.1.45: max_tokens counts the thinking too.  A client that caps the reply at 8192 (the desktop agent's
             # harness sends max_completion_tokens: 8192 on every request) and a task the model thinks long about got
             # the cut-off in the middle of the thinking and NO answer.  So thinking is closed early enough to leave
@@ -13211,6 +13221,10 @@ class Service:
                                 else:
                                     text = (REASONING_WRAP_UP.partition("\n" + THINK_END)[0] + INK_END
                                             + (force or INK_MSG))
+                            elif self.call_format == "nemochonk":
+                                # NemoChonk's own block end is one special token; the generic sentence costs
+                                # ~16 extra tokens and leaves short task caps (64) no room for the answer.
+                                text = parser.think_end + (force or "")
                             else:
                                 text = closed_with(REASONING_WRAP_UP, parser.think_end,
                                                    compact=self.compact_think) + (force or "")
