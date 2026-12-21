@@ -126,7 +126,7 @@ void Nemochonk::load_geometry() {
     opt_.prefill_prefetch = false;
     opt_.ram_experts_mib = -1;
     opt_.snap_dtype = SnapDtype::kF32;
-    opt_.kv_grow = true;
+    // kv_grow stays as main left it: true by default, false with --kv-whole (preallocated attention cache).
     opt_.prompt_batch = std::min(opt_.prompt_batch, 4096);   // explicit --prompt-batch is kept; scratch is GPU memory
     if (!opt_.prompt_batch_explicit) opt_.prompt_batch = std::min(opt_.prompt_batch, 512);   // NemoChonk's prompt scratch + single-up staging fit 8 GB cards at 512
 
