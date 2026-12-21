@@ -52,7 +52,7 @@
                 {%- endfor -%}
                 {{- '][/AVAILABLE_TOOLS]' -}}
             {%- endif -%}
-            {%- set effort = reasoning_effort | default('low', true) -%}
+            {%- set effort = reasoning_effort | default('high', true) -%}
             {%- if effort not in ['low', 'high', 'max'] -%}
                 {{- raise_exception('reasoning_effort must be low, high or max') -}}
             {%- endif -%}

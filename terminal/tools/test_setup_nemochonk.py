@@ -1,5 +1,5 @@
 """Tests for setup.py's NemoChonk Nano 95B A7B Preview family: its pinned AtomicChat IQ2_M file, the full
-Mistral/NemoChonk chat template written over the GGUF's short embedded one, reasoning_effort default low, the
+Mistral/NemoChonk chat template written over the GGUF's short embedded one, reasoning_effort default high, the
 one-card/one-request notes, strata_inspect recognition and the catalog's SCAFFOLD status.
 
     python -m unittest tools.test_setup_nemochonk
@@ -48,7 +48,7 @@ class Pins(unittest.TestCase):
         src = FULL_TEMPLATE.read_text(encoding="utf-8")
         for marker in ("[AVAILABLE_TOOLS]", "[MODEL_SETTINGS]", "[TOOL_CALLS]", "[ARGS]", "[TOOL_RESULTS]"):
             self.assertIn(marker, src)
-        self.assertIn("default('low', true)", src)
+        self.assertIn("default('high', true)", src)
 
     def test_strata_inspect_recognises_arch_and_poly_rows(self):
         import strata_inspect as SI
@@ -97,7 +97,7 @@ class Main(unittest.TestCase):
             self.assertNotIn(flag, args)
         self.assertEqual(cfg["model_name"], "nemochonk-nano-95b-a7b-preview-iq2_m")
         self.assertEqual(cfg["display_name"], "NemoChonk Nano 95B A7B Preview IQ2_M")
-        self.assertEqual(cfg["reasoning_effort"], "low")
+        self.assertEqual(cfg["reasoning_effort"], "high")
         self.assertEqual(cfg["parallel"], 1)
         self.assertNotIn("vision", cfg)
         self.assertNotIn("mtp", cfg)

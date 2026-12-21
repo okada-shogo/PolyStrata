@@ -252,13 +252,14 @@ _EFFORT_QWEN4 = {"none": None, "off": None, "minimal": None, "disabled": None, "
 _EFFORT_INKLING = {"none": None, "off": None, "disabled": None, "false": None,
                    "minimal": "minimal", "low": "low", "medium": 0.4, "high": "high",
                    "xhigh": "xhigh", "max": "max", "maximum": "max"}
-# NemoChonk's chat template accepts only low, high or max (default low).  Everything a client may send is clamped into
-# those three levels: none/off/minimal/low -> low, medium/high -> high, xhigh/max -> max.
+# NemoChonk's chat template accepts only low, high or max (the model card's default is high; there is no off level).
+# Everything a client may send is clamped into those three levels: none/off/minimal/low -> low, medium/high -> high,
+# xhigh/max -> max.
 _EFFORT_NEMOCHONK = {"none": "low", "off": "low", "disabled": "low", "false": "low",
                      "minimal": "low", "min": "low", "low": "low",
                      "medium": "high", "med": "high", "high": "high",
                      "xhigh": "max", "max": "max", "maximum": "max"}
-NEMOCHONK_DEFAULT_EFFORT = "low"
+NEMOCHONK_DEFAULT_EFFORT = "high"
 NEMOCHONK_EFFORTS = ("low", "high", "max")
 
 

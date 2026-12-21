@@ -4,7 +4,7 @@
 
 The engine's forward path lives in engine/src/poly/nemochonk.cpp; these tests cover everything on the Python side
 without a GPU or the 34 GB model: the GGUF's embedded short template, the full Mistral/NemoChonk template that ships
-with the server, the [THINK]/[TOOL_CALLS]/[TOOL_RESULTS] output parser, reasoning_effort (default low, mapped to the
+with the server, the [THINK]/[TOOL_CALLS]/[TOOL_RESULTS] output parser, reasoning_effort (default high, mapped to the
 template's low/high/max), stop/control tokens and tool_choice="none" bans.
 """
 from __future__ import annotations
@@ -107,9 +107,9 @@ class FullTemplate(unittest.TestCase):
         self.assertEqual(toolformat.tool_format(src), "nemochonk")
         self.assertIs(parser_for_template(src), NemochonkOutputParser)
 
-    def test_default_effort_is_low_and_invalid_efforts_raise(self):
+    def test_default_effort_is_high_and_invalid_efforts_raise(self):
         out = self.render([{"role": "user", "content": "Hello."}])
-        self.assertIn('[MODEL_SETTINGS]{"reasoning_effort": "low"}[/MODEL_SETTINGS]', out)
+        self.assertIn('[MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS]', out)
         out = self.render([{"role": "user", "content": "Hello."}], reasoning_effort="max")
         self.assertIn('[MODEL_SETTINGS]{"reasoning_effort": "max"}[/MODEL_SETTINGS]', out)
         with self.assertRaises(TemplateRequestError):
@@ -270,12 +270,12 @@ class EffortMapping(unittest.TestCase):
         with self.assertRaises(ValueError):
             frontend.effort_kwargs("ludicrous")
 
-    def test_template_kwargs_defaults_low_and_clamps(self):
-        self.assertEqual(nemochonk_template_kwargs({}), {"reasoning_effort": "low"})
+    def test_template_kwargs_defaults_high_and_clamps(self):
+        self.assertEqual(nemochonk_template_kwargs({}), {"reasoning_effort": "high"})
         self.assertEqual(nemochonk_template_kwargs({"reasoning_effort": "medium"}), {"reasoning_effort": "high"})
         self.assertEqual(nemochonk_template_kwargs({"reasoning_effort": "xhigh"}), {"reasoning_effort": "max"})
         self.assertEqual(nemochonk_template_kwargs({"enable_thinking": False}), {"reasoning_effort": "low"})
-        self.assertEqual(nemochonk_effort_level(None), "low")
+        self.assertEqual(nemochonk_effort_level(None), "high")
         self.assertEqual(nemochonk_effort_level("high"), "high")
 
     def test_clean_shared_defaults_accepts_nemochonk_efforts(self):
@@ -303,10 +303,10 @@ class ServiceWiring(unittest.TestCase):
         self.assertEqual(self.svc.supported_reasoning_efforts(), ["low", "high", "max"])
         self.assertEqual(self.svc.effective_effort_position(), "start")
         info = self.svc.reasoning_effort_info()
-        self.assertEqual((info["default_effort"], info["supported_efforts"]), ("low", ["low", "high", "max"]))
+        self.assertEqual((info["default_effort"], info["supported_efforts"]), ("high", ["low", "high", "max"]))
 
-    def test_render_prompt_defaults_low_and_maps_efforts(self):
-        for kwargs, effort in (({}, "low"), ({"reasoning_effort": "low"}, "low"),
+    def test_render_prompt_defaults_high_and_maps_efforts(self):
+        for kwargs, effort in (({}, "high"), ({"reasoning_effort": "low"}, "low"),
                                ({"reasoning_effort": "medium"}, "high"),
                                ({"reasoning_effort": "high"}, "high"),
                                ({"reasoning_effort": "xhigh"}, "max"),
