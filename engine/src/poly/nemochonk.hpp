@@ -65,10 +65,10 @@ private:
         // latent MoE matrices
         Dev gate_inp, latent_down, latent_up;
         std::vector<float> probs_b;    ///< exp_probs_b.bias (host)
-        // attention caches (fp16)
-        uint16_t* k_cache = nullptr;   ///< one row of head_dim halves a token
-        uint16_t* v_cache = nullptr;
-        uint16_t* idx_cache = nullptr; ///< one row of idx_dim halves a token
+        // attention caches (fp16, q8_0 or q4_0 rows; see NemoKvFormat)
+        uint8_t* k_cache = nullptr;    ///< one row of nemochonk_kv_row_bytes(head_dim_, kv_format_)
+        uint8_t* v_cache = nullptr;
+        uint8_t* idx_cache = nullptr;  ///< one row of nemochonk_kv_row_bytes(idx_dim_, kv_format_)
     };
 
     void attention_layer(Block& B, int il, int n);
@@ -86,6 +86,7 @@ private:
     float decay_min_ = 0.f, norm_eps_ = 0.f;
     int q_width_ = 0;   ///< ssm_state * ssm_groups
     int sel_stride_ = 0;
+    NemoKvFormat kv_format_ = NemoKvFormat::kFp16;
 
     // device scratch (per token buffers hold rows_ tokens)
     float* shared_x_ = nullptr;

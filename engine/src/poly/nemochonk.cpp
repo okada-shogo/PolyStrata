@@ -102,8 +102,11 @@ void Nemochonk::load_geometry() {
         throw std::runtime_error("NemoChonk: GDP geometry is not supported (state 128, 3 updates, 64 values a group)");
     if (cfg.moe_latent % 32 != 0 || cfg.n_ff_exp % 32 != 0 || cfg.n_expert > 1024 || cfg.n_used > 32)
         throw std::runtime_error("NemoChonk: latent MoE geometry is not supported");
-    if (opt_.kv_format != KvFmt::kAuto && opt_.kv_format != KvFmt::kFp16)
-        throw std::runtime_error("NemoChonk supports fp16 KV caches only (use --kv fp16 or leave --kv at its default)");
+    if (opt_.kv_format != KvFmt::kAuto && opt_.kv_format != KvFmt::kFp16 && opt_.kv_format != KvFmt::kQ8_0 &&
+        opt_.kv_format != KvFmt::kQ4_0)
+        throw std::runtime_error("NemoChonk supports fp16, q8_0 and q4_0 KV caches (use --kv fp16, q8_0 or q4_0)");
+    kv_format_ = opt_.kv_format == KvFmt::kQ8_0 ? NemoKvFormat::kQ8_0 :
+                 opt_.kv_format == KvFmt::kQ4_0 ? NemoKvFormat::kQ4_0 : NemoKvFormat::kFp16;
     if (opt_.batch > 0) throw std::runtime_error("NemoChonk does not support --batch / parallel sequences yet");
     if (!opt_.draft_model.empty() || !opt_.dmtp_dir.empty())
         throw std::runtime_error("NemoChonk MTP / external draft models are not supported yet");
@@ -113,7 +116,8 @@ void Nemochonk::load_geometry() {
         kernels::gemm_iq_i8_turing(true);   // Turing sm_75 single-up needs the m8n8k16 i8 MMA
         kernels::gemm_iq_i8_allow(39, true);   // MXFP4 experts (the native-precision UD-Q4_K_XL GGUF)
     }
-    opt_.kv_format = KvFmt::kFp16;
+    opt_.kv_format = kv_format_ == NemoKvFormat::kQ8_0 ? KvFmt::kQ8_0 :
+                     kv_format_ == NemoKvFormat::kQ4_0 ? KvFmt::kQ4_0 : KvFmt::kFp16;
     opt_.kv_resident = 0;
     opt_.kv_block_cache = 0;
     opt_.basinkv = false;
@@ -363,9 +367,11 @@ void Nemochonk::alloc_caches() {
             B.rec_state = st + at;
             at += rec;
         } else if (runs(il)) {
-            B.k_cache = (uint16_t*) kv_alloc((size_t) head_dim_ * sizeof(uint16_t), 1);
-            B.v_cache = (uint16_t*) kv_alloc((size_t) head_dim_ * sizeof(uint16_t), 1);
-            B.idx_cache = (uint16_t*) kv_alloc((size_t) idx_dim_ * sizeof(uint16_t), 1);
+            const size_t krb = nemochonk_kv_row_bytes(head_dim_, kv_format_);
+            const size_t irb = nemochonk_kv_row_bytes(idx_dim_, kv_format_);
+            B.k_cache = (uint8_t*) kv_alloc(krb, 1);
+            B.v_cache = (uint8_t*) kv_alloc(krb, 1);
+            B.idx_cache = (uint8_t*) kv_alloc(irb, 1);
         }
     }
     if (at != recurrent_floats()) throw std::logic_error("NemoChonk: recurrent state layout mismatch");
@@ -437,9 +443,9 @@ void Nemochonk::attention_layer(Block& B, int il, int n) {
     float* const idx_y[2] = {idx_w_, idx_k_};
     lin_multi(idx_w, idx_y, 2, layer_in_, n);
     layer_norm(idx_k_, fp(B.idx_k_norm_w), fp(B.idx_k_norm_b), idx_k_normed_, idx_dim_, n, norm_eps_, st_);
-    store_f16(k_attn_, B.k_cache, head_dim_, pos_, n, st_);
-    store_f16(v_attn_, B.v_cache, head_dim_, pos_, n, st_);
-    store_f16(idx_k_normed_, B.idx_cache, idx_dim_, pos_, n, st_);
+    nemochonk_store_kv(k_attn_, B.k_cache, head_dim_, pos_, n, kv_format_, st_);
+    nemochonk_store_kv(v_attn_, B.v_cache, head_dim_, pos_, n, kv_format_, st_);
+    nemochonk_store_kv(idx_k_normed_, B.idx_cache, idx_dim_, pos_, n, kv_format_, st_);
     T.mark(13, st_);
 
     ck(cudaMemsetAsync(sel_n_, 0, (size_t) n * sizeof(int32_t), cs(st_)), "indexer");
@@ -454,15 +460,15 @@ void Nemochonk::attention_layer(Block& B, int il, int n) {
             const int m = std::min(batch, need - done);
             const int row0 = first + done;
             nemochonk_idx_select_rows(idx_q_ + (size_t) row0 * idx_heads_ * idx_dim_,
-                                      idx_w_ + (size_t) row0 * idx_heads_, B.idx_cache, idx_score_,
+                                      idx_w_ + (size_t) row0 * idx_heads_, B.idx_cache, kv_format_, idx_score_,
                                       sel_ + (size_t) row0 * sel_stride_, sel_n_ + row0, m, pos_ + row0, idx_top_k_,
                                       idx_dim_, idx_heads_, wscale, sel_stride_, score_stride, st_);
         }
     }
     T.mark(14, st_);
     const float scale = 1.0f / std::sqrt((float) head_dim_);
-    nemochonk_attend(q_attn_, B.k_cache, B.v_cache, sel_, sel_n_, sel_stride_, pos_, n, attn_o_, head_dim_, n_head_,
-                     scale, st_, attn_split_, (size_t) 64 * 16 * 258, first < n);
+    nemochonk_attend(q_attn_, B.k_cache, B.v_cache, kv_format_, sel_, sel_n_, sel_stride_, pos_, n, attn_o_, head_dim_,
+                     n_head_, scale, st_, attn_split_, (size_t) 64 * 16 * 258, first < n);
     T.mark(15, st_);
     lin(B.wo, attn_o_, ao_, n);
     T.mark(16, st_);
@@ -630,7 +636,8 @@ void Nemochonk::save_layer(int il, int64_t, uint8_t* dst) {
 }
 
 size_t Nemochonk::card_row_bytes() const {
-    const size_t per_layer = 2u * (size_t) head_dim_ * sizeof(uint16_t) + (size_t) idx_dim_ * sizeof(uint16_t);
+    const size_t per_layer = 2u * nemochonk_kv_row_bytes(head_dim_, kv_format_) +
+                             nemochonk_kv_row_bytes(idx_dim_, kv_format_);
     size_t layers = 0;
     for (const Block& B : blocks_)
         if (B.k_cache) ++layers;
@@ -641,18 +648,20 @@ void Nemochonk::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
     if (first < 0 || n < 0 || first + n > opt_.max_context)
         throw std::logic_error("save_rows: the rows are outside the context");
     ck(cudaStreamSynchronize(cs(st_)), "save rows");
-    const size_t kb = (size_t) n * head_dim_ * sizeof(uint16_t);
+    const size_t krb = nemochonk_kv_row_bytes(head_dim_, kv_format_);
+    const size_t irb = nemochonk_kv_row_bytes(idx_dim_, kv_format_);
+    const size_t kb = (size_t) n * krb;
     const size_t vb = kb;
-    const size_t ib = (size_t) n * idx_dim_ * sizeof(uint16_t);
+    const size_t ib = (size_t) n * irb;
     for (int il = 0; il < config_.n_layer; ++il) {
         const Block& B = blocks_[(size_t) il];
         if (!B.k_cache) continue;
         if (n > 0) {
-            ck(cudaMemcpy(dst, B.k_cache + (size_t) first * head_dim_, kb, cudaMemcpyDeviceToHost), "save rows");
+            ck(cudaMemcpy(dst, B.k_cache + (size_t) first * krb, kb, cudaMemcpyDeviceToHost), "save rows");
             dst += kb;
-            ck(cudaMemcpy(dst, B.v_cache + (size_t) first * head_dim_, vb, cudaMemcpyDeviceToHost), "save rows");
+            ck(cudaMemcpy(dst, B.v_cache + (size_t) first * krb, vb, cudaMemcpyDeviceToHost), "save rows");
             dst += vb;
-            ck(cudaMemcpy(dst, B.idx_cache + (size_t) first * idx_dim_, ib, cudaMemcpyDeviceToHost), "save rows");
+            ck(cudaMemcpy(dst, B.idx_cache + (size_t) first * irb, ib, cudaMemcpyDeviceToHost), "save rows");
             dst += ib;
         } else {
             dst += kb + vb + ib;
@@ -665,24 +674,26 @@ void Nemochonk::load_card_rows(const uint8_t* src, int64_t from, int64_t count, 
         throw std::logic_error("load_rows: the rows are outside what was saved");
     cover(first + n);
     ck(cudaStreamSynchronize(cs(st_)), "load rows");
-    const size_t kb = (size_t) n * head_dim_ * sizeof(uint16_t);
+    const size_t krb = nemochonk_kv_row_bytes(head_dim_, kv_format_);
+    const size_t irb = nemochonk_kv_row_bytes(idx_dim_, kv_format_);
+    const size_t kb = (size_t) n * krb;
     const size_t vb = kb;
-    const size_t ib = (size_t) n * idx_dim_ * sizeof(uint16_t);
-    const size_t skip_k = (size_t) (first - from) * head_dim_ * sizeof(uint16_t);
-    const size_t skip_i = (size_t) (first - from) * idx_dim_ * sizeof(uint16_t);
+    const size_t ib = (size_t) n * irb;
+    const size_t skip_k = (size_t) (first - from) * krb;
+    const size_t skip_i = (size_t) (first - from) * irb;
     for (int il = 0; il < config_.n_layer; ++il) {
         const Block& B = blocks_[(size_t) il];
         if (!B.k_cache) continue;
         if (n > 0) {
-            ck(cudaMemcpy(B.k_cache + (size_t) first * head_dim_, src + skip_k, kb, cudaMemcpyHostToDevice), "load rows");
-            src += (size_t) count * head_dim_ * sizeof(uint16_t);
-            ck(cudaMemcpy(B.v_cache + (size_t) first * head_dim_, src + skip_k, vb, cudaMemcpyHostToDevice), "load rows");
-            src += (size_t) count * head_dim_ * sizeof(uint16_t);
-            ck(cudaMemcpy(B.idx_cache + (size_t) first * idx_dim_, src + skip_i, ib, cudaMemcpyHostToDevice),
+            ck(cudaMemcpy(B.k_cache + (size_t) first * krb, src + skip_k, kb, cudaMemcpyHostToDevice), "load rows");
+            src += (size_t) count * krb;
+            ck(cudaMemcpy(B.v_cache + (size_t) first * krb, src + skip_k, vb, cudaMemcpyHostToDevice), "load rows");
+            src += (size_t) count * krb;
+            ck(cudaMemcpy(B.idx_cache + (size_t) first * irb, src + skip_i, ib, cudaMemcpyHostToDevice),
                "load rows");
-            src += (size_t) count * idx_dim_ * sizeof(uint16_t);
+            src += (size_t) count * irb;
         } else {
-            src += 2 * (size_t) count * head_dim_ * sizeof(uint16_t) + (size_t) count * idx_dim_ * sizeof(uint16_t);
+            src += 2 * (size_t) count * krb + (size_t) count * irb;
         }
     }
 }

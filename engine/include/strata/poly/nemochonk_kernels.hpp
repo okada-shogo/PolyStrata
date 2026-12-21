@@ -7,6 +7,21 @@
 
 namespace strata::poly {
 
+/// NemoChonk's KV cache row format.  fp16 is the original uint16 halves; Q8_0 and Q4_0 keep one row as
+/// defined by nemochonk_kv_row_bytes() (codes followed by fp16 scales for Q8_0, block_q4_0 blocks for Q4_0).
+enum class NemoKvFormat { kFp16 = 0, kQ8_0 = 1, kQ4_0 = 2 };
+
+inline size_t nemochonk_kv_row_bytes(int dim, NemoKvFormat fmt) {
+    switch (fmt) {
+        case NemoKvFormat::kQ8_0: return (size_t) dim + (size_t) (dim / 32) * 2;
+        case NemoKvFormat::kQ4_0: return (size_t) (dim / 32) * 18;
+        default: return (size_t) dim * 2;
+    }
+}
+
+/// Stores tokens' rows from the given position in the layer's KV cache in the selected format.
+void nemochonk_store_kv(const float* x, void* cache, int dim, int64_t pos, int rows, NemoKvFormat fmt, void* stream);
+
 /// out[i] = (relu(clamp * tanh(x[i] / clamp)))^2 per row of n values (clamp <= 0: plain relu^2).
 void relu2_clamp_rows(const float* x, float* out, int n, int rows, float clamp, void* stream);
 
@@ -43,25 +58,26 @@ void gdp_layer(const float* q_proj, const float* k_proj, const float* v_proj, co
                float* conv_state, float* rec_state, float* out, int rows, int heads, int updates, float rms_eps,
                bool has_decay_min, float decay_min, void* stream);
 
-/// Causal DSA attention: q [rows][n_head*dim] fp32, k_cache/v_cache fp16 [context][dim] (one KV head),
-/// sel/sel_n optional top-k key lists per query (sel_n[t] == 0: all keys 0..pos+t); out [rows][n_head*dim].
-/// split_scratch (optional, split_floats floats) enables the split-key path for small row counts (decode/verify):
-/// each query token's keys are split across blocks, partial online-softmax states are merged into out.
-void nemochonk_attend(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, const int32_t* sel,
+/// Causal DSA attention: q [rows][n_head*dim] fp32, k_cache/v_cache [context] rows of `dim` values in `fmt`
+/// (one KV head), sel/sel_n optional top-k key lists per query (sel_n[t] == 0: all keys 0..pos+t);
+/// out [rows][n_head*dim]. split_scratch (optional, split_floats floats) enables the split-key path for small row
+/// counts (decode/verify): each query token's keys are split across blocks, partial online-softmax states are
+/// merged into out.
+void nemochonk_attend(const float* q, const void* k_cache, const void* v_cache, NemoKvFormat fmt, const int32_t* sel,
                       const int32_t* sel_n, int sel_stride, int64_t pos, int rows, float* out, int dim, int n_head,
                       float scale, void* stream, float* split_scratch = nullptr, size_t split_floats = 0,
                       bool sel_active = true);
 
 /// One query row of the lightning indexer: score all causal keys 0..pos_row, select the top_k highest into sel_row,
 /// and write top_k to *n_out.  q_row [heads*dim], w_row [heads] (raw projection, scaled here by wscale = 1/sqrt(dim*heads)).
-void nemochonk_idx_select_row(const float* q_row, const float* w_row, const uint16_t* k_cache, float* score_buf,
-                              int32_t* sel_row, int32_t* n_out, int64_t pos_row, int top_k, int dim, int heads,
-                              float wscale, void* stream);
+void nemochonk_idx_select_row(const float* q_row, const float* w_row, const void* k_cache, NemoKvFormat fmt,
+                              float* score_buf, int32_t* sel_row, int32_t* n_out, int64_t pos_row, int top_k, int dim,
+                              int heads, float wscale, void* stream);
 /// Batch indexer selection: one block a query row, all rows in one launch.  q_rows [rows][heads*dim], w_rows
 /// [rows][heads], score_ws [rows][score_stride] scratch; sel_rows [rows][sel_stride], sel_n [rows].
-void nemochonk_idx_select_rows(const float* q_rows, const float* w_rows, const uint16_t* k_cache, float* score_ws,
-                               int32_t* sel_rows, int32_t* sel_n, int rows, int64_t base_pos, int top_k, int dim,
-                               int heads, float wscale, int sel_stride, int score_stride, void* stream);
+void nemochonk_idx_select_rows(const float* q_rows, const float* w_rows, const void* k_cache, NemoKvFormat fmt,
+                               float* score_ws, int32_t* sel_rows, int32_t* sel_n, int rows, int64_t base_pos, int top_k,
+                               int dim, int heads, float wscale, int sel_stride, int score_stride, void* stream);
 
 /// Copy floats from mapped pinned host memory to device memory from a kernel (no H2D copy engine: the weight upload
 /// DMA holds that engine in FIFO order behind a whole layer's weights).

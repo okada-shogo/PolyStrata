@@ -858,15 +858,161 @@ __global__ void gdp_norm_kernel(float* __restrict__ out, const float* __restrict
     p[tid] = x * rsqrtf(ss / 64.0f + rms_eps) * ssm_norm[head * 64 + tid];
 }
 
+// ---------------------------------------------------------------- KV cache row formats (fp16, Q8_0, Q4_0)
+
+// A quantized row is self-contained: codes followed by one fp16 scale per 32-value block (Q8_0), or packed
+// block_q4_0 blocks (Q4_0).  These helpers read one row's value(s) on the fly so the kernels stay the same as
+// the fp16 ones and need no extra dequantized buffer.
+
+__device__ __forceinline__ float nemo_q8_clamp_scale(float amax) {
+    if (!(amax > 0.0f)) return 0.0f;
+    return fminf(amax / 127.0f, 515.5f);
+}
+__device__ __forceinline__ int8_t nemo_q8_code(float v, float id) {
+    if (isnan(v)) return 0;
+    float q = rintf(v * id);
+    q = fminf(fmaxf(q, -127.0f), 127.0f);
+    return (int8_t) q;
+}
+__device__ __forceinline__ float nemo_q8_scale(const uint8_t* row, int dim, int blk) {
+    const uint16_t bits = *reinterpret_cast<const uint16_t*>(row + dim + (size_t) blk * 2);
+    return __half2float(__ushort_as_half(bits));
+}
+__device__ __forceinline__ float nemo_q4_scale(const uint8_t* p) {
+    const uint16_t bits = *reinterpret_cast<const uint16_t*>(p);
+    return __half2float(__ushort_as_half(bits));
+}
+
+template <int FMT>
+__device__ __forceinline__ float nemo_kv_value(const uint8_t* cache, size_t row_bytes, int key, int dim, int d) {
+    const uint8_t* const row = cache + (size_t) key * row_bytes;
+    if constexpr (FMT == 0) {
+        return __half2float(*reinterpret_cast<const __half*>(row + (size_t) d * 2));
+    } else if constexpr (FMT == 1) {
+        const int blk = d >> 5;
+        return (float) (int8_t) row[d] * nemo_q8_scale(row, dim, blk);
+    } else {
+        const int blk = d >> 5;
+        const uint8_t* const p = row + (size_t) blk * 18;
+        const uint8_t byte = p[2 + (d & 15)];
+        const int code = (int) ((d & 16) ? (byte >> 4) : (byte & 0x0f)) - 8;
+        return (float) code * nemo_q4_scale(p);
+    }
+}
+
+template <int FMT>
+__device__ __forceinline__ float2 nemo_kv_value2(const uint8_t* cache, size_t row_bytes, int key, int dim, int d2) {
+    const uint8_t* const row = cache + (size_t) key * row_bytes;
+    if constexpr (FMT == 0) {
+        const __half2 h = *reinterpret_cast<const __half2*>(row + (size_t) d2 * 2);
+        return __half22float2(h);
+    } else if constexpr (FMT == 1) {
+        const int blk = d2 >> 5;
+        const float sc = nemo_q8_scale(row, dim, blk);
+        return make_float2((float) (int8_t) row[d2] * sc, (float) (int8_t) row[d2 + 1] * sc);
+    } else {
+        const int blk = d2 >> 5;
+        const uint8_t* const p = row + (size_t) blk * 18;
+        const float sc = nemo_q4_scale(p);
+        const int off = d2 & 31;
+        int q0, q1;
+        if (off < 16) {
+            q0 = (int) (p[2 + off] & 0x0f) - 8;
+            q1 = (int) (p[2 + off + 1] & 0x0f) - 8;
+        } else {
+            q0 = (int) (p[2 + off - 16] >> 4) - 8;
+            q1 = (int) (p[2 + off - 15] >> 4) - 8;
+        }
+        return make_float2((float) q0 * sc, (float) q1 * sc);
+    }
+}
+
+template <int FMT>
+__device__ __forceinline__ void nemo_kv_values8(const uint8_t* cache, size_t row_bytes, int key, int dim, int off,
+                                                float out[8]) {
+    const uint8_t* const row = cache + (size_t) key * row_bytes;
+    if constexpr (FMT == 0) {
+        const __half* const krow = reinterpret_cast<const __half*>(row) + off;
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const float2 f = __half22float2(*reinterpret_cast<const __half2*>(krow + q * 2));
+            out[2 * q] = f.x;
+            out[2 * q + 1] = f.y;
+        }
+    } else if constexpr (FMT == 1) {
+        const int blk = off >> 5;
+        const float sc = nemo_q8_scale(row, dim, blk);
+#pragma unroll
+        for (int q = 0; q < 8; ++q) out[q] = (float) (int8_t) row[off + q] * sc;
+    } else {
+        const int blk = off >> 5;
+        const uint8_t* const p = row + (size_t) blk * 18;
+        const float sc = nemo_q4_scale(p);
+#pragma unroll
+        for (int q = 0; q < 8; ++q) {
+            const int d = off + q;
+            const uint8_t byte = p[2 + (d & 15)];
+            const int code = (int) ((d & 16) ? (byte >> 4) : (byte & 0x0f)) - 8;
+            out[q] = (float) code * sc;
+        }
+    }
+}
+
+template <int FMT>
+__device__ __forceinline__ void nemo_load_block_half(const uint8_t* cache, size_t row_bytes, int key, int dim, int blk,
+                                                     __half* dst) {
+    const uint8_t* const row = cache + (size_t) key * row_bytes;
+    if constexpr (FMT == 0) {
+        const __half* const src = reinterpret_cast<const __half*>(row) + (size_t) blk * 32;
+#pragma unroll
+        for (int j = 0; j < 32; ++j) dst[j] = src[j];
+    } else if constexpr (FMT == 1) {
+        const float sc = nemo_q8_scale(row, dim, blk);
+        const int8_t* const c = reinterpret_cast<const int8_t*>(row + (size_t) blk * 32);
+#pragma unroll
+        for (int j = 0; j < 32; ++j) dst[j] = __float2half((float) c[j] * sc);
+    } else {
+        const uint8_t* const p = row + (size_t) blk * 18;
+        const float sc = nemo_q4_scale(p);
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            const uint8_t byte = p[2 + j];
+            dst[j] = __float2half((float) ((int) (byte & 0x0f) - 8) * sc);
+            dst[j + 16] = __float2half((float) ((int) (byte >> 4) - 8) * sc);
+        }
+    }
+}
+
+template <int FMT>
+__device__ __forceinline__ void nemo_load_tile_half(__half (*kv)[256], const uint8_t* cache, size_t row_bytes, int tile0,
+                                                    int lim, int tid) {
+    if constexpr (FMT == 0) {
+        const int maxkey = lim - 1;
+        for (int e = tid; e < 1024; e += 256) {
+            const int kk = e >> 5;
+            const int c = e & 31;
+            const int key = tile0 + kk < lim ? tile0 + kk : maxkey;
+            const uint4* src = reinterpret_cast<const uint4*>(cache + (size_t) key * row_bytes + (size_t) c * 16);
+            reinterpret_cast<uint4*>(&kv[kk][0])[c] = *src;
+        }
+    } else {
+        const int kk = tid >> 3;
+        const int blk = tid & 7;
+        const int key = tile0 + kk < lim ? tile0 + kk : lim - 1;
+        nemo_load_block_half<FMT>(cache, row_bytes, key, 256, blk, kv[kk] + blk * 32);
+    }
+}
+
 // ---------------------------------------------------------------- DSA attention
 
 constexpr int kAttnTile = 16;
 
-template <int NV>
-__global__ void nemochonk_attend_kernel(const float* __restrict__ q, const uint16_t* __restrict__ kc,
-                                        const uint16_t* __restrict__ vc, const int32_t* __restrict__ sel,
-                                        const int32_t* __restrict__ sel_n, int sel_stride, int64_t pos, int rows,
-                                        float* __restrict__ out, int dim, int n_head, float scale) {
+template <int NV, int FMT>
+__global__ void nemochonk_attend_kernel(const float* __restrict__ q, const uint8_t* __restrict__ kc,
+                                        const uint8_t* __restrict__ vc, size_t row_bytes,
+                                        const int32_t* __restrict__ sel, const int32_t* __restrict__ sel_n,
+                                        int sel_stride, int64_t pos, int rows, float* __restrict__ out, int dim,
+                                        int n_head, float scale) {
     const int t = blockIdx.x;
     if (t >= rows) return;
     // K/V tile staged once in shared memory for all heads (MQA).  Layout [2][tile][256] floats:
@@ -902,9 +1048,7 @@ __global__ void nemochonk_attend_kernel(const float* __restrict__ q, const uint1
             const int key = use_sel ? sel[(size_t) t * sel_stride + pos_k] : pos_k;
             const int kv = tid >= 128;
             const int d2 = (tid & 127) * 2;
-            const uint16_t* src = (kv ? vc : kc) + (size_t) key * dim + d2;
-            const __half2 h = *reinterpret_cast<const __half2*>(src);
-            const float2 f = __half22float2(h);
+            const float2 f = nemo_kv_value2<FMT>(kv ? vc : kc, row_bytes, key, dim, d2);
             float* dst = &s_kv[kv][kk][d2];
             dst[0] = f.x;
             dst[1] = f.y;
@@ -985,12 +1129,12 @@ __global__ void nemochonk_attend_kernel(const float* __restrict__ q, const uint1
 
 // Split-key attention for few query rows (decode/verify): block (t, sp) computes a partial online-softmax state over
 // key slice sp of token t's keys; the merge kernel combines the splits per (token, head).
-template <int NV>
-__global__ void nemochonk_attend_split_kernel(const float* __restrict__ q, const uint16_t* __restrict__ kc,
-                                              const uint16_t* __restrict__ vc, const int32_t* __restrict__ sel,
-                                              const int32_t* __restrict__ sel_n, int sel_stride, int64_t pos,
-                                              int rows, int dim, int n_head, float scale, int splits,
-                                              float* __restrict__ scratch) {
+template <int NV, int FMT>
+__global__ void nemochonk_attend_split_kernel(const float* __restrict__ q, const uint8_t* __restrict__ kc,
+                                              const uint8_t* __restrict__ vc, size_t row_bytes,
+                                              const int32_t* __restrict__ sel, const int32_t* __restrict__ sel_n,
+                                              int sel_stride, int64_t pos, int rows, int dim, int n_head, float scale,
+                                              int splits, float* __restrict__ scratch) {
     constexpr int kStride = 258;
     const int t = blockIdx.x, sp = blockIdx.y;
     if (t >= rows || sp >= splits) return;
@@ -1024,9 +1168,7 @@ __global__ void nemochonk_attend_split_kernel(const float* __restrict__ q, const
             const int key = use_sel ? sel[(size_t) t * sel_stride + pos_k] : pos_k;
             const int kv = tid >= 128;
             const int d2 = (tid & 127) * 2;
-            const uint16_t* src = (kv ? vc : kc) + (size_t) key * dim + d2;
-            const __half2 h = *reinterpret_cast<const __half2*>(src);
-            const float2 f = __half22float2(h);
+            const float2 f = nemo_kv_value2<FMT>(kv ? vc : kc, row_bytes, key, dim, d2);
             float* dst = &s_kv[kv][kk][d2];
             dst[0] = f.x;
             dst[1] = f.y;
@@ -1157,23 +1299,10 @@ __device__ __forceinline__ float attn_warp_sum(float v) {
     return v;
 }
 
-__device__ __forceinline__ void attn_load_kv_tile(__half (*kv)[256], const uint16_t* cache, int tile0, int lim,
-                                                  int tid) {
-    // 32 keys x 256 halves = 1024 uint4; 256 threads copy 4 uint4 each (a warp copies one 512-byte key row),
-    // clamping the last partial tile.
-    const int maxkey = lim - 1;
-    for (int e = tid; e < 1024; e += 256) {
-        const int kk = e >> 5;
-        const int c = e & 31;
-        const int key = tile0 + kk < lim ? tile0 + kk : maxkey;
-        const uint4* src = reinterpret_cast<const uint4*>(cache + (size_t) key * 256) + c;
-        reinterpret_cast<uint4*>(&kv[kk][0])[c] = *src;
-    }
-}
-
+template <int FMT>
 __global__ void __launch_bounds__(256) nemochonk_attend_tf_kernel(
-    const float* __restrict__ q, const uint16_t* __restrict__ kc, const uint16_t* __restrict__ vc, int rows, int64_t pos,
-    float* __restrict__ out, float scale) {
+    const float* __restrict__ q, const uint8_t* __restrict__ kc, const uint8_t* __restrict__ vc, size_t row_bytes,
+    int rows, int64_t pos, float* __restrict__ out, float scale) {
     using namespace nvcuda;
     __shared__ NemochonkAttnTfShared sh;
     const int t0 = blockIdx.x * 2;
@@ -1218,7 +1347,7 @@ __global__ void __launch_bounds__(256) nemochonk_attend_tf_kernel(
 
     // Pass 1: per-head max score over all causal keys.
     for (int tile0 = 0; tile0 < lim1; tile0 += 32) {
-        attn_load_kv_tile(sh.kv, kc, tile0, lim1, tid);
+        nemo_load_tile_half<FMT>(sh.kv, kc, row_bytes, tile0, lim1, tid);
         __syncthreads();
         compute_qk();
         __syncthreads();
@@ -1246,7 +1375,7 @@ __global__ void __launch_bounds__(256) nemochonk_attend_tf_kernel(
     wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> ap;
     wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> bv;
     for (int tile0 = 0; tile0 < lim1; tile0 += 32) {
-        attn_load_kv_tile(sh.kv, kc, tile0, lim1, tid);
+        nemo_load_tile_half<FMT>(sh.kv, kc, row_bytes, tile0, lim1, tid);
         __syncthreads();
         compute_qk();
         __syncthreads();
@@ -1265,7 +1394,7 @@ __global__ void __launch_bounds__(256) nemochonk_attend_tf_kernel(
             if (lane == 0) sh.sl[tok][h] += ls;
         }
         __syncthreads();
-        attn_load_kv_tile(sh.kv, vc, tile0, lim1, tid);
+        nemo_load_tile_half<FMT>(sh.kv, vc, row_bytes, tile0, lim1, tid);
         __syncthreads();
         // Output fragments: warp's token x four 16-dim tiles, two 16-key k-steps of this 32-key supertile.
 #pragma unroll
@@ -1311,8 +1440,9 @@ struct NemochonkAttnSelShared {
     float sl[16];                 // 64 B
 };
 
+template <int FMT>
 __global__ void __launch_bounds__(256) nemochonk_attend_tf_sel_kernel(
-    const float* __restrict__ q, const uint16_t* __restrict__ kc, const uint16_t* __restrict__ vc,
+    const float* __restrict__ q, const uint8_t* __restrict__ kc, const uint8_t* __restrict__ vc, size_t row_bytes,
     const int32_t* __restrict__ sel, const int32_t* __restrict__ sel_n, int sel_stride, int64_t pos, int rows,
     float* __restrict__ out, float scale) {
     using namespace nvcuda;
@@ -1339,14 +1469,21 @@ __global__ void __launch_bounds__(256) nemochonk_attend_tf_sel_kernel(
     wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> aq;
     wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> bk;
     wmma::fragment<wmma::accumulator, 16, 16, 16, float> sacc;
-    auto load_tile = [&](const uint16_t* cache, int tile0) {
-        const int maxkey = nkeys - 1;
-        for (int e = tid; e < 1024; e += 256) {
-            const int kk = e >> 5, c = e & 31;
+    auto load_tile = [&](const uint8_t* cache, int tile0) {
+        if constexpr (FMT == 0) {
+            const int maxkey = nkeys - 1;
+            for (int e = tid; e < 1024; e += 256) {
+                const int kk = e >> 5, c = e & 31;
+                const int j = tile0 + kk;
+                const int key = key_at(j < nkeys ? j : maxkey);
+                const uint4* src = reinterpret_cast<const uint4*>(cache + (size_t) key * row_bytes + (size_t) c * 16);
+                reinterpret_cast<uint4*>(&sh.kv[kk][0])[c] = *src;
+            }
+        } else {
+            const int kk = tid >> 3, blk = tid & 7;
             const int j = tile0 + kk;
-            const int key = key_at(j < nkeys ? j : maxkey);
-            const uint4* src = reinterpret_cast<const uint4*>(cache + (size_t) key * 256) + c;
-            reinterpret_cast<uint4*>(&sh.kv[kk][0])[c] = *src;
+            const int key = key_at(j < nkeys ? j : nkeys - 1);
+            nemo_load_block_half<FMT>(cache, row_bytes, key, 256, blk, &sh.kv[kk][blk * 32]);
         }
     };
     auto compute_qk = [&]() {
@@ -1466,8 +1603,9 @@ struct NemochonkAttnOnlineShared {
 // is explicit so the running output can be rescaled by each head's alpha before the tile's product is added.
 // Padded shared strides and the smaller partial buffer keep the block under 32 KB (3 blocks per SM).  Works for
 // both selected-key rows and causal rows.
+template <int FMT>
 __global__ void __launch_bounds__(256) nemochonk_attend_online_kernel(
-    const float* __restrict__ q, const uint16_t* __restrict__ kc, const uint16_t* __restrict__ vc,
+    const float* __restrict__ q, const uint8_t* __restrict__ kc, const uint8_t* __restrict__ vc, size_t row_bytes,
     const int32_t* __restrict__ sel, const int32_t* __restrict__ sel_n, int sel_stride, int64_t pos, int rows,
     float* __restrict__ out, float scale) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -1523,39 +1661,53 @@ __global__ void __launch_bounds__(256) nemochonk_attend_online_kernel(
         for (int j = 0; j < 4; ++j) acc[i][j] = 0.f;
     for (int tile0 = 0; tile0 < nkeys; tile0 += 32) {
         const int maxkey = nkeys - 1;
-        for (int e = tid; e < 1024; e += 256) {
-            const int kk = e >> 5, c = e & 31;
+        if constexpr (FMT == 0) {
+            for (int e = tid; e < 1024; e += 256) {
+                const int kk = e >> 5, c = e & 31;
+                const int j = tile0 + kk;
+                const int key = key_at(j < nkeys ? j : maxkey);
+                const uint4* sk = reinterpret_cast<const uint4*>(kc + (size_t) key * row_bytes + (size_t) c * 16);
+                void* dk = &sh.kv[kk][0] + c * 8;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"((unsigned)__cvta_generic_to_shared(dk)), "l"(sk) : "memory");
+#else
+                *reinterpret_cast<uint4*>(dk) = *sk;
+#endif
+            }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+            asm volatile("cp.async.commit_group;\ncp.async.wait_group 0;\n" ::: "memory");
+#endif
+        } else {
+            const int kk = tid >> 3, blk = tid & 7;
             const int j = tile0 + kk;
             const int key = key_at(j < nkeys ? j : maxkey);
-            const uint4* sk = reinterpret_cast<const uint4*>(kc + (size_t) key * 256) + c;
-            void* dk = &sh.kv[kk][0] + c * 8;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"((unsigned)__cvta_generic_to_shared(dk)), "l"(sk) : "memory");
-#else
-            *reinterpret_cast<uint4*>(dk) = *sk;
-#endif
+            nemo_load_block_half<FMT>(kc, row_bytes, key, 256, blk, &sh.kv[kk][blk * 32]);
         }
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-        asm volatile("cp.async.commit_group;\ncp.async.wait_group 0;\n" ::: "memory");
-#endif
         __syncthreads();
         compute_qk();
         __syncthreads();
-        for (int e = tid; e < 1024; e += 256) {
-            const int kk = e >> 5, c = e & 31;
+        if constexpr (FMT == 0) {
+            for (int e = tid; e < 1024; e += 256) {
+                const int kk = e >> 5, c = e & 31;
+                const int j = tile0 + kk;
+                const int key = key_at(j < nkeys ? j : maxkey);
+                const uint4* sv = reinterpret_cast<const uint4*>(vc + (size_t) key * row_bytes + (size_t) c * 16);
+                void* dv = &sh.kv[kk][0] + c * 8;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"((unsigned)__cvta_generic_to_shared(dv)), "l"(sv) : "memory");
+#else
+                *reinterpret_cast<uint4*>(dv) = *sv;
+#endif
+            }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+            asm volatile("cp.async.commit_group;\n" ::: "memory");
+#endif
+        } else {
+            const int kk = tid >> 3, blk = tid & 7;
             const int j = tile0 + kk;
             const int key = key_at(j < nkeys ? j : maxkey);
-            const uint4* sv = reinterpret_cast<const uint4*>(vc + (size_t) key * 256) + c;
-            void* dv = &sh.kv[kk][0] + c * 8;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"((unsigned)__cvta_generic_to_shared(dv)), "l"(sv) : "memory");
-#else
-            *reinterpret_cast<uint4*>(dv) = *sv;
-#endif
+            nemo_load_block_half<FMT>(vc, row_bytes, key, 256, blk, &sh.kv[kk][blk * 32]);
         }
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-        asm volatile("cp.async.commit_group;\n" ::: "memory");
-#endif
         const int tkeys = nkeys - tile0 < 32 ? nkeys - tile0 : 32;
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
@@ -1577,9 +1729,11 @@ __global__ void __launch_bounds__(256) nemochonk_attend_online_kernel(
                 sh.sl[h] = sh.sl[h] * alpha + ps;
             }
         }
+        if constexpr (FMT == 0) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-        asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+            asm volatile("cp.async.wait_group 0;\n" ::: "memory");
 #endif
+        }
         __syncthreads();
         const float a0 = sh.alpha[gid], a1 = sh.alpha[gid + 8];
 #pragma unroll
@@ -1632,8 +1786,9 @@ __device__ __forceinline__ uint32_t ordered_key(float f) {
 }
 
 // One block (256 threads) a query row.  score_buf holds at least pos_row+1 floats.
+template <int FMT>
 __global__ void idx_select_row_kernel(const float* __restrict__ q_row, const float* __restrict__ w_row,
-                                      const uint16_t* __restrict__ kc, float* __restrict__ score_buf,
+                                      const uint8_t* __restrict__ kc, size_t row_bytes, float* __restrict__ score_buf,
                                       int32_t* __restrict__ sel_row, int32_t* __restrict__ n_out, int p, int top_k,
                                       int dim, int heads, float wscale) {
     __shared__ float sq[4 * 128];
@@ -1647,14 +1802,15 @@ __global__ void idx_select_row_kernel(const float* __restrict__ q_row, const flo
     for (int i = tid; i < heads; i += blockDim.x) sw[i] = w_row[i] * wscale;
     __syncthreads();
     for (int j = tid; j <= p; j += blockDim.x) {
-        const uint16_t* k = kc + (size_t) j * dim;
-        float score = 0.f;
-        for (int h = 0; h < heads; ++h) {
-            const float* qh = sq + h * dim;
-            float dot = 0.f;
-            for (int d = 0; d < dim; ++d) dot += qh[d] * __half2float(*reinterpret_cast<const __half*>(&k[d]));
-            score += fmaxf(dot, 0.f) * sw[h];
+        float dots[4] = {0.f, 0.f, 0.f, 0.f};
+        for (int d = 0; d < dim; ++d) {
+            const float kv = nemo_kv_value<FMT>(kc, row_bytes, j, dim, d);
+#pragma unroll
+            for (int h = 0; h < 4; ++h)
+                if (h < heads) dots[h] += sq[h * dim + d] * kv;
         }
+        float score = 0.f;
+        for (int h = 0; h < heads; ++h) score += fmaxf(dots[h], 0.f) * sw[h];
         score_buf[j] = score;
     }
     __syncthreads();
@@ -1731,8 +1887,9 @@ __device__ int block_scan_inclusive(int v, int tid, int* warp_sums) {
     return (x + off) | (total << 16);
 }
 
+template <int FMT>
 __global__ void idx_select_rows_kernel(const float* __restrict__ q_rows, const float* __restrict__ w_rows,
-                                       const uint16_t* __restrict__ kc, float* __restrict__ scores,
+                                       const uint8_t* __restrict__ kc, size_t row_bytes, float* __restrict__ scores,
                                        int32_t* __restrict__ sel_rows, int32_t* __restrict__ sel_n, int rows,
                                        int64_t base_pos, int top_k, int dim, int heads, float wscale, int sel_stride,
                                        int score_stride) {
@@ -1771,14 +1928,8 @@ __global__ void idx_select_rows_kernel(const float* __restrict__ q_rows, const f
         }
     }
     auto score_key = [&](int j) {
-        const uint16_t* const krow = kc + (size_t) j * (size_t) dim + sl * 8;
         float kf[8];
-#pragma unroll
-        for (int q = 0; q < 4; ++q) {
-            const float2 f = __half22float2(*reinterpret_cast<const __half2*>(krow + q * 2));
-            kf[2 * q] = f.x;
-            kf[2 * q + 1] = f.y;
-        }
+        nemo_kv_values8<FMT>(kc, row_bytes, j, dim, sl * 8, kf);
         float total = 0.f;
 #pragma unroll
         for (int gg = 0; gg < 2; ++gg) {
@@ -1867,9 +2018,10 @@ __global__ void idx_select_rows_kernel(const float* __restrict__ q_rows, const f
 // Decode's indexer selection over a long context: the one query row's scores over its keys are computed by many
 // blocks (one warp a key, the same reductions as idx_select_rows_kernel, so the scores agree to the bit), then one
 // block picks top_k from them.  The single-block kernel spends its time on one SM while a decode call is one row.
+template <int FMT>
 __global__ void idx_score_dec_kernel(const float* __restrict__ q_rows, const float* __restrict__ w_rows,
-                                     const uint16_t* __restrict__ kc, float* __restrict__ scores, int rows,
-                                     int64_t base_pos, int dim, int heads, float wscale, int score_stride) {
+                                     const uint8_t* __restrict__ kc, size_t row_bytes, float* __restrict__ scores,
+                                     int rows, int64_t base_pos, int dim, int heads, float wscale, int score_stride) {
     const int r = blockIdx.y;
     if (r >= rows) return;
     const int wid = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -1898,14 +2050,8 @@ __global__ void idx_score_dec_kernel(const float* __restrict__ q_rows, const flo
         }
     }
     for (int j = gw; j < nkeys; j += nw) {
-        const uint16_t* const krow = kc + (size_t) j * (size_t) dim + sl * 8;
         float kf[8];
-#pragma unroll
-        for (int q = 0; q < 4; ++q) {
-            const float2 f = __half22float2(*reinterpret_cast<const __half2*>(krow + q * 2));
-            kf[2 * q] = f.x;
-            kf[2 * q + 1] = f.y;
-        }
+        nemo_kv_values8<FMT>(kc, row_bytes, j, dim, sl * 8, kf);
         float total = 0.f;
 #pragma unroll
         for (int gg = 0; gg < 2; ++gg) {
@@ -2412,12 +2558,73 @@ void gdp_layer(const float* q_proj, const float* k_proj, const float* v_proj, co
     }
 }
 
-void nemochonk_attend(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, const int32_t* sel,
-                      const int32_t* sel_n, int sel_stride, int64_t pos, int rows, float* out, int dim, int n_head,
-                      float scale, void* stream, float* split_scratch, size_t split_floats, bool sel_active) {
+__global__ void nemo_store_q8_kernel(const float* __restrict__ x, uint8_t* __restrict__ cache, int dim, int row_bytes,
+                                     int64_t pos) {
+    const int lane = threadIdx.x;
+    const int nb = dim >> 5;
+    const int gb = blockIdx.x;
+    const int row = gb / nb, blk = gb % nb;
+    const float v = x[(size_t) row * dim + (size_t) blk * 32 + lane];
+    float amax = fabsf(v);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    const float d = nemo_q8_clamp_scale(amax);
+    const float id = d > 0.f ? 1.0f / d : 0.0f;
+    uint8_t* const dst = cache + (size_t) (pos + row) * (size_t) row_bytes;
+    dst[(size_t) blk * 32 + lane] = (uint8_t) nemo_q8_code(v, id);
+    if (lane == 0) *reinterpret_cast<uint16_t*>(dst + dim + (size_t) blk * 2) = __half_as_ushort(__float2half(d));
+}
+
+__global__ void nemo_store_q4_kernel(const float* __restrict__ x, uint8_t* __restrict__ cache, int dim, int row_bytes,
+                                     int64_t pos) {
+    const int lane = threadIdx.x;
+    const int nb = dim >> 5;
+    const int gb = blockIdx.x;
+    const int row = gb / nb, blk = gb % nb;
+    const float v = x[(size_t) row * dim + (size_t) blk * 32 + lane];
+    float amax = fabsf(v), mval = v;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        const float oa = __shfl_xor_sync(0xffffffffu, amax, o);
+        const float om = __shfl_xor_sync(0xffffffffu, mval, o);
+        if (oa > amax || (oa == amax && om > mval)) {
+            amax = oa;
+            mval = om;
+        }
+    }
+    const float d = mval / -8.0f;
+    const float id = d != 0.f ? 1.0f / d : 0.0f;
+    int q = __float2int_rz(v * id + 8.5f);
+    q = q < 0 ? 0 : (q > 15 ? 15 : q);
+    const int partner = (lane < 16) ? lane + 16 : lane - 16;
+    const int qp = __shfl_sync(0xffffffffu, q, partner);
+    uint8_t* const dst = cache + (size_t) (pos + row) * (size_t) row_bytes + (size_t) blk * 18;
+    if (lane < 16) dst[2 + lane] = (uint8_t) (q | (qp << 4));
+    if (lane == 0) *reinterpret_cast<uint16_t*>(dst) = __half_as_ushort(__float2half(d));
+}
+
+void nemochonk_store_kv(const float* x, void* cache, int dim, int64_t pos, int rows, NemoKvFormat fmt, void* stream) {
     if (rows <= 0) return;
-    if (dim % 32 != 0 || dim > 256 || n_head % 2 != 0 || n_head > 16)
-        throw std::invalid_argument("nemochonk_attend: dim must be a multiple of 32 up to 256 and heads even up to 16");
+    if ((dim & 31) != 0) throw std::invalid_argument("nemochonk_store_kv: dim must be a multiple of 32");
+    if (fmt == NemoKvFormat::kFp16) {
+        store_f16(x, reinterpret_cast<uint16_t*>(cache), dim, pos, rows, stream);
+        return;
+    }
+    const int row_bytes = (int) nemochonk_kv_row_bytes(dim, fmt);
+    const int nb = dim >> 5;
+    const unsigned blocks = (unsigned) (rows * (int64_t) nb);
+    if (fmt == NemoKvFormat::kQ8_0)
+        nemo_store_q8_kernel<<<blocks, 32, 0, cs(stream)>>>(x, reinterpret_cast<uint8_t*>(cache), dim, row_bytes, pos);
+    else
+        nemo_store_q4_kernel<<<blocks, 32, 0, cs(stream)>>>(x, reinterpret_cast<uint8_t*>(cache), dim, row_bytes, pos);
+    ck("nemochonk_store_kv");
+}
+
+template <int FMT>
+void nemo_attend_impl(const float* q, const uint8_t* k_cache, const uint8_t* v_cache, size_t row_bytes,
+                      const int32_t* sel, const int32_t* sel_n, int sel_stride, int64_t pos, int rows, float* out,
+                      int dim, int n_head, float scale, void* stream, float* split_scratch, size_t split_floats,
+                      bool sel_active) {
     static const bool tf_on = [] {
         const char* v = std::getenv("STRATA_ATTN_TF");
         return !(v && v[0] == '0');
@@ -2433,7 +2640,8 @@ void nemochonk_attend(const float* q, const uint16_t* k_cache, const uint16_t* v
         if (online_ok) {
             int st = online_attr[dev].load(std::memory_order_acquire);
             if (st == 0) {
-                if (cudaFuncSetAttribute(nemochonk_attend_online_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                if (cudaFuncSetAttribute(nemochonk_attend_online_kernel<FMT>,
+                                         cudaFuncAttributeMaxDynamicSharedMemorySize,
                                          (int) sizeof(NemochonkAttnOnlineShared)) == cudaSuccess)
                     st = 1;
                 else {
@@ -2447,19 +2655,19 @@ void nemochonk_attend(const float* q, const uint16_t* k_cache, const uint16_t* v
             (void) cudaGetLastError();
         }
         if (online_ok) {
-            nemochonk_attend_online_kernel<<<rows, 256, sizeof(NemochonkAttnOnlineShared), cs(stream)>>>(
-                q, k_cache, v_cache, sel_active ? sel : nullptr, sel_active ? sel_n : nullptr, sel_stride, pos, rows,
-                out, scale);
+            nemochonk_attend_online_kernel<FMT><<<rows, 256, sizeof(NemochonkAttnOnlineShared), cs(stream)>>>(
+                q, k_cache, v_cache, row_bytes, sel_active ? sel : nullptr, sel_active ? sel_n : nullptr, sel_stride,
+                pos, rows, out, scale);
             ck("nemochonk_attend_online");
             return;
         }
         if (!sel_active) {
-            nemochonk_attend_tf_kernel<<<(rows + 1) / 2, 256, 0, cs(stream)>>>(q, k_cache, v_cache, rows, pos, out,
-                                                                               scale);
+            nemochonk_attend_tf_kernel<FMT><<<(rows + 1) / 2, 256, 0, cs(stream)>>>(
+                q, k_cache, v_cache, row_bytes, rows, pos, out, scale);
             ck("nemochonk_attend_tf");
         } else {
-            nemochonk_attend_tf_sel_kernel<<<rows, 256, 0, cs(stream)>>>(q, k_cache, v_cache, sel, sel_n, sel_stride,
-                                                                         pos, rows, out, scale);
+            nemochonk_attend_tf_sel_kernel<FMT><<<rows, 256, 0, cs(stream)>>>(
+                q, k_cache, v_cache, row_bytes, sel, sel_n, sel_stride, pos, rows, out, scale);
             ck("nemochonk_attend_tf_sel");
         }
         return;
@@ -2482,15 +2690,14 @@ void nemochonk_attend(const float* q, const uint16_t* k_cache, const uint16_t* v
 #define NEMO_ATTN_CASE(N)                                                                                       \
     case N:                                                                                                     \
         if (splits > 1) {                                                                                       \
-            nemochonk_attend_split_kernel<N><<<dim3(rows, splits), 256, 0, cs(stream)>>>(                      \
-                q, k_cache, v_cache, sel, sel_n, sel_stride, pos, rows, dim, n_head, scale, splits,             \
+            nemochonk_attend_split_kernel<N, FMT><<<dim3(rows, splits), 256, 0, cs(stream)>>>(                 \
+                q, k_cache, v_cache, row_bytes, sel, sel_n, sel_stride, pos, rows, dim, n_head, scale, splits,  \
                 split_scratch);                                                                                 \
             nemochonk_attend_merge_kernel<N><<<rows, 256, 0, cs(stream)>>>(split_scratch, splits, out, rows,    \
                                                                            dim, n_head);                        \
         } else {                                                                                                \
-            nemochonk_attend_kernel<N><<<rows, 256, 0, cs(stream)>>>(q, k_cache, v_cache, sel, sel_n,           \
-                                                                      sel_stride, pos, rows, out, dim, n_head, \
-                                                                      scale);                                   \
+            nemochonk_attend_kernel<N, FMT><<<rows, 256, 0, cs(stream)>>>(                                     \
+                q, k_cache, v_cache, row_bytes, sel, sel_n, sel_stride, pos, rows, out, dim, n_head, scale);    \
         }                                                                                                       \
         break;
         NEMO_ATTN_CASE(1)
@@ -2507,38 +2714,90 @@ void nemochonk_attend(const float* q, const uint16_t* k_cache, const uint16_t* v
     ck("nemochonk_attend");
 }
 
-void nemochonk_idx_select_row(const float* q_row, const float* w_row, const uint16_t* k_cache, float* score_buf,
-                              int32_t* sel_row, int32_t* n_out, int64_t pos_row, int top_k, int dim, int heads,
-                              float wscale, void* stream) {
+void nemochonk_attend(const float* q, const void* k_cache, const void* v_cache, NemoKvFormat fmt, const int32_t* sel,
+                      const int32_t* sel_n, int sel_stride, int64_t pos, int rows, float* out, int dim, int n_head,
+                      float scale, void* stream, float* split_scratch, size_t split_floats, bool sel_active) {
+    if (rows <= 0) return;
+    if (dim % 32 != 0 || dim > 256 || n_head % 2 != 0 || n_head > 16)
+        throw std::invalid_argument("nemochonk_attend: dim must be a multiple of 32 up to 256 and heads even up to 16");
+    const size_t row_bytes = nemochonk_kv_row_bytes(dim, fmt);
+    const uint8_t* const kc = reinterpret_cast<const uint8_t*>(k_cache);
+    const uint8_t* const vc = reinterpret_cast<const uint8_t*>(v_cache);
+    switch (fmt) {
+        case NemoKvFormat::kQ8_0:
+            nemo_attend_impl<1>(q, kc, vc, row_bytes, sel, sel_n, sel_stride, pos, rows, out, dim, n_head, scale,
+                                stream, split_scratch, split_floats, sel_active);
+            break;
+        case NemoKvFormat::kQ4_0:
+            nemo_attend_impl<2>(q, kc, vc, row_bytes, sel, sel_n, sel_stride, pos, rows, out, dim, n_head, scale,
+                                stream, split_scratch, split_floats, sel_active);
+            break;
+        default:
+            nemo_attend_impl<0>(q, kc, vc, row_bytes, sel, sel_n, sel_stride, pos, rows, out, dim, n_head, scale,
+                                stream, split_scratch, split_floats, sel_active);
+            break;
+    }
+}
+
+void nemochonk_idx_select_row(const float* q_row, const float* w_row, const void* k_cache, NemoKvFormat fmt,
+                              float* score_buf, int32_t* sel_row, int32_t* n_out, int64_t pos_row, int top_k, int dim,
+                              int heads, float wscale, void* stream) {
     if (pos_row < 0) throw std::invalid_argument("nemochonk_idx_select_row: negative position");
     if (dim != 128 || heads > 4) throw std::invalid_argument("nemochonk_idx_select_row: dim 128 and <= 4 heads");
-    idx_select_row_kernel<<<1, 256, 0, cs(stream)>>>(q_row, w_row, k_cache, score_buf, sel_row, n_out, (int) pos_row,
-                                                     top_k, dim, heads, wscale);
+    const size_t row_bytes = nemochonk_kv_row_bytes(dim, fmt);
+    const uint8_t* const kc = reinterpret_cast<const uint8_t*>(k_cache);
+    if (fmt == NemoKvFormat::kQ8_0)
+        idx_select_row_kernel<1><<<1, 256, 0, cs(stream)>>>(q_row, w_row, kc, row_bytes, score_buf, sel_row, n_out,
+                                                                  (int) pos_row, top_k, dim, heads, wscale);
+    else if (fmt == NemoKvFormat::kQ4_0)
+        idx_select_row_kernel<2><<<1, 256, 0, cs(stream)>>>(q_row, w_row, kc, row_bytes, score_buf, sel_row, n_out,
+                                                                  (int) pos_row, top_k, dim, heads, wscale);
+    else
+        idx_select_row_kernel<0><<<1, 256, 0, cs(stream)>>>(q_row, w_row, kc, row_bytes, score_buf, sel_row, n_out,
+                                                                  (int) pos_row, top_k, dim, heads, wscale);
     ck("nemochonk_idx_select_row");
 }
 
-void nemochonk_idx_select_rows(const float* q_rows, const float* w_rows, const uint16_t* k_cache, float* score_ws,
-                               int32_t* sel_rows, int32_t* sel_n, int rows, int64_t base_pos, int top_k, int dim,
-                               int heads, float wscale, int sel_stride, int score_stride, void* stream) {
-    if (rows <= 0) return;
-    if (base_pos < 0 || dim != 128 || heads <= 0 || heads > 4 || sel_stride < top_k || score_stride <= 0)
-        throw std::invalid_argument("nemochonk_idx_select_rows: invalid geometry");
+template <int FMT>
+void nemo_idx_select_rows_impl(const float* q_rows, const float* w_rows, const uint8_t* kc, size_t row_bytes,
+                               float* score_ws, int32_t* sel_rows, int32_t* sel_n, int rows, int64_t base_pos,
+                               int top_k, int dim, int heads, float wscale, int sel_stride, int score_stride,
+                               void* stream) {
     if (rows == 1 && base_pos + 1 >= 256) {
         const int nkeys = (int) (base_pos + 1);
         int blocks = (nkeys + 127) / 128;
         if (blocks < 1) blocks = 1;
         if (blocks > 64) blocks = 64;
-        idx_score_dec_kernel<<<dim3(blocks, 1), 256, 0, cs(stream)>>>(q_rows, w_rows, k_cache, score_ws, rows,
-                                                                     base_pos, dim, heads, wscale, score_stride);
+        idx_score_dec_kernel<FMT><<<dim3(blocks, 1), 256, 0, cs(stream)>>>(
+            q_rows, w_rows, kc, row_bytes, score_ws, rows, base_pos, dim, heads, wscale, score_stride);
         ck("nemochonk_idx_score_dec");
         idx_topk_row_kernel<<<1, 256, 0, cs(stream)>>>(score_ws, sel_rows, sel_n, nkeys, top_k);
         ck("nemochonk_idx_topk_row");
         return;
     }
-    idx_select_rows_kernel<<<rows, 256, 0, cs(stream)>>>(q_rows, w_rows, k_cache, score_ws, sel_rows, sel_n, rows,
-                                                          base_pos, top_k, dim, heads, wscale, sel_stride,
-                                                          score_stride);
+    idx_select_rows_kernel<FMT><<<rows, 256, 0, cs(stream)>>>(
+        q_rows, w_rows, kc, row_bytes, score_ws, sel_rows, sel_n, rows, base_pos, top_k, dim, heads, wscale, sel_stride,
+        score_stride);
     ck("nemochonk_idx_select_rows");
+}
+
+void nemochonk_idx_select_rows(const float* q_rows, const float* w_rows, const void* k_cache, NemoKvFormat fmt,
+                               float* score_ws, int32_t* sel_rows, int32_t* sel_n, int rows, int64_t base_pos, int top_k,
+                               int dim, int heads, float wscale, int sel_stride, int score_stride, void* stream) {
+    if (rows <= 0) return;
+    if (base_pos < 0 || dim != 128 || heads <= 0 || heads > 4 || sel_stride < top_k || score_stride <= 0)
+        throw std::invalid_argument("nemochonk_idx_select_rows: invalid geometry");
+    const size_t row_bytes = nemochonk_kv_row_bytes(dim, fmt);
+    const uint8_t* const kc = reinterpret_cast<const uint8_t*>(k_cache);
+    if (fmt == NemoKvFormat::kQ8_0)
+        nemo_idx_select_rows_impl<1>(q_rows, w_rows, kc, row_bytes, score_ws, sel_rows, sel_n, rows, base_pos, top_k,
+                                     dim, heads, wscale, sel_stride, score_stride, stream);
+    else if (fmt == NemoKvFormat::kQ4_0)
+        nemo_idx_select_rows_impl<2>(q_rows, w_rows, kc, row_bytes, score_ws, sel_rows, sel_n, rows, base_pos, top_k,
+                                     dim, heads, wscale, sel_stride, score_stride, stream);
+    else
+        nemo_idx_select_rows_impl<0>(q_rows, w_rows, kc, row_bytes, score_ws, sel_rows, sel_n, rows, base_pos, top_k,
+                                     dim, heads, wscale, sel_stride, score_stride, stream);
 }
 
 __global__ void copy_host_to_dev_kernel(float* __restrict__ d, const float* __restrict__ h, int64_t n) {

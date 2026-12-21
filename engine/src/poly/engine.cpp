@@ -4899,15 +4899,15 @@ std::unique_ptr<Engine> Engine::open(const Options& given) {
     if (!o.ple_gguf.empty() && !qwen4)
         throw std::runtime_error("--ple-gguf is supported only for qwen4exp; this is a '" + name + "' model");
     if (o.kv_format == KvFmt::kQ8_0 && !qwen35 && !qwen4 && name != "kolibri1" && name != "flint" && name != "lfm2moe" &&
-        name != "laguna" && name != "inkling2_loop" &&
-        name != "inkling2")
-        throw std::runtime_error("--kv q8_0 is supported for qwen35moe, qwen4exp, kolibri1, flint, lfm2moe, laguna and "
-                                 "Inkling 2 models in v1; this is a '" + name + "' model");
-    // q4_0 is Qwen35's, Qwen4's and Inkling 2's (the other architectures read a q8_0 cache, not this one, and would
-    // run fp16 without a word)
-    if (o.kv_format == KvFmt::kQ4_0 && !qwen35 && !qwen4 && name != "inkling2_loop" && name != "inkling2")
-        throw std::runtime_error("--kv q4_0 is supported for qwen35moe, qwen4exp and Inkling 2 models in v1; this is a '" +
-                                 name + "' model");
+        name != "laguna" && name != "inkling2_loop" && name != "inkling2" && name != "nemochonk")
+        throw std::runtime_error("--kv q8_0 is supported for qwen35moe, qwen4exp, kolibri1, flint, lfm2moe, laguna, "
+                                 "NemoChonk and Inkling 2 models in v1; this is a '" + name + "' model");
+    // q4_0 is Qwen35's, Qwen4's, NemoChonk's and Inkling 2's (the other architectures read a q8_0 cache, not this
+    // one, and would run fp16 without a word)
+    if (o.kv_format == KvFmt::kQ4_0 && !qwen35 && !qwen4 && name != "inkling2_loop" && name != "inkling2" &&
+        name != "nemochonk")
+        throw std::runtime_error("--kv q4_0 is supported for qwen35moe, qwen4exp, NemoChonk and Inkling 2 models in "
+                                 "v1; this is a '" + name + "' model");
     // --kv-resident streams the attention caches from host RAM: Qwen35's and Qwen4's (kv_stage_, the pinned rows)
     if (o.kv_resident > 0 && !qwen35 && !qwen4)
         throw std::runtime_error("--kv-resident is supported for qwen35moe and qwen4exp models in v1; this is a '" +
@@ -5049,8 +5049,9 @@ std::unique_ptr<Engine> Engine::open(const Options& given) {
                                      "' model");
     }
     if (name == "nemochonk") {
-        if (o.kv_format != KvFmt::kAuto && o.kv_format != KvFmt::kFp16)
-            throw std::runtime_error("NemoChonk supports --kv fp16 only (this is a 'nemochonk' model)");
+        if (o.kv_format != KvFmt::kAuto && o.kv_format != KvFmt::kFp16 && o.kv_format != KvFmt::kQ8_0 &&
+            o.kv_format != KvFmt::kQ4_0)
+            throw std::runtime_error("NemoChonk supports --kv fp16, q8_0 and q4_0 (this is a 'nemochonk' model)");
         if (o.batch > 0)
             throw std::runtime_error("NemoChonk does not support --batch / parallel sequences yet");
         if (!o.draft_model.empty() || !o.dmtp_dir.empty())
