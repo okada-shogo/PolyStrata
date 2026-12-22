@@ -74,10 +74,12 @@ void nemochonk_idx_select_row(const float* q_row, const float* w_row, const void
                               float* score_buf, int32_t* sel_row, int32_t* n_out, int64_t pos_row, int top_k, int dim,
                               int heads, float wscale, void* stream);
 /// Batch indexer selection: one block a query row, all rows in one launch.  q_rows [rows][heads*dim], w_rows
-/// [rows][heads], score_ws [rows][score_stride] scratch; sel_rows [rows][sel_stride], sel_n [rows].
+/// [rows][heads], score_ws [rows][score_stride] scratch; sel_rows [rows][sel_stride], sel_n [rows].  spread: a few
+/// rows (a drafting window) are each scored by many blocks, as decode's one row is, not by one block a row.
 void nemochonk_idx_select_rows(const float* q_rows, const float* w_rows, const void* k_cache, NemoKvFormat fmt,
                                float* score_ws, int32_t* sel_rows, int32_t* sel_n, int rows, int64_t base_pos, int top_k,
-                               int dim, int heads, float wscale, int sel_stride, int score_stride, void* stream);
+                               int dim, int heads, float wscale, int sel_stride, int score_stride, void* stream,
+                               bool spread = false);
 
 /// Copy floats from mapped pinned host memory to device memory from a kernel (no H2D copy engine: the weight upload
 /// DMA holds that engine in FIFO order behind a whole layer's weights).

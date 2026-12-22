@@ -43,6 +43,9 @@ protected:
     bool can_record(int n) const override { (void) n; return false; }
     bool layer_records() const override { return false; }
     bool shared_recorded() const override { return false; }
+    // The two halves of a window would share this class's per-token buffers (shared_out_, layer_in_, ...), which
+    // shift_rows() does not move.
+    bool window_halves() const override { return false; }
 
 private:
     struct Block {

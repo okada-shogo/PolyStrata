@@ -27502,7 +27502,7 @@ void Engine::window(const int32_t* tokens, int t, const PolyTreeSpec* tree) {
     // The halves go through the layers one after the other in order, each at its own rows of r_ (run()), so not
     // where the layers keep rows of their own or do not run in order (reads_by_layer()): Inkling 2's looped core
     // ran once a token in halves, and its answers lost words.
-    if (timed && !freeze_experts_) halves_ = ahead_slots_ == 0 && reads_by_layer() && pick_way(t);
+    if (timed && !freeze_experts_) halves_ = ahead_slots_ == 0 && reads_by_layer() && window_halves() && pick_way(t);
     const Clock::time_point t0 = Clock::now();
     const bool use_tree = !next_ && !pass_ && !halves_ && tree != nullptr && !tree->is_linear && t >= 2 && t <= 8 &&
                           tree_verify_active(t);

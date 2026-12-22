@@ -121,7 +121,12 @@ void Nemochonk::load_geometry() {
     opt_.kv_resident = 0;
     opt_.kv_block_cache = 0;
     opt_.basinkv = false;
-    opt_.window = 1;
+    // Prompt-lookup drafting (--lookup) is opt-in here: only an explicit --window 2..8 turns it on.  Each guess keeps
+    // a copy of the recurrent state in VRAM (window - 1 copies a card).
+    if (opt_.window < 2) opt_.window = 1;
+    if (opt_.window > 1 && lo_ == 0)
+        std::fprintf(stderr, "strata-poly: nemochonk: experimental prompt-lookup drafting, up to %d tokens a window\n",
+                     opt_.window);
     opt_.draft = false;
     opt_.defer_rank = -1;
     opt_.cold_lut = false;
@@ -464,7 +469,8 @@ void Nemochonk::attention_layer(Block& B, int il, int n) {
             nemochonk_idx_select_rows(idx_q_ + (size_t) row0 * idx_heads_ * idx_dim_,
                                       idx_w_ + (size_t) row0 * idx_heads_, B.idx_cache, kv_format_, idx_score_,
                                       sel_ + (size_t) row0 * sel_stride_, sel_n_ + row0, m, pos_ + row0, idx_top_k_,
-                                      idx_dim_, idx_heads_, wscale, sel_stride_, score_stride, st_);
+                                      idx_dim_, idx_heads_, wscale, sel_stride_, score_stride, st_,
+                                      /*spread=*/snap_bits_ != 0);
         }
     }
     T.mark(14, st_);
@@ -488,9 +494,27 @@ void Nemochonk::gdp_layer_run(Block& B, int n) {
     float* const gproj_y[6] = {gdp_q_, gdp_k_, gdp_v_, gdp_alpha_, gdp_beta_, gdp_gate_};
     lin_multi(gproj_w, gproj_y, 6, layer_in_, n);
     T.mark(18, st_);
-    gdp_layer(gdp_q_, gdp_k_, gdp_v_, gdp_alpha_, gdp_beta_, fp(B.g_conv_w), fp(B.g_a), fp(B.g_dt), gdp_gate_,
-              fp(B.g_norm), gdp_qn_, gdp_kn_, gdp_vn_, gdp_bw_, gdp_dec_, B.conv_state, B.rec_state, gdp_out_, n,
-              ssm_groups_, ssm_r_, rms_eps_, has_decay_min_, decay_min_, st_);
+    const auto recur = [&](int first, int rows) {
+        const size_t r = (size_t) first;
+        gdp_layer(gdp_q_ + r * q_width_, gdp_k_ + r * q_width_ * ssm_r_, gdp_v_ + r * ssm_inner_ * ssm_r_,
+                  gdp_alpha_ + r * ssm_groups_, gdp_beta_ + r * ssm_groups_ * ssm_r_, fp(B.g_conv_w), fp(B.g_a),
+                  fp(B.g_dt), gdp_gate_ + r * ssm_inner_, fp(B.g_norm), gdp_qn_, gdp_kn_, gdp_vn_, gdp_bw_, gdp_dec_,
+                  B.conv_state, B.rec_state, gdp_out_ + r * ssm_inner_, rows, ssm_groups_, ssm_r_, rms_eps_,
+                  has_decay_min_, decay_min_, st_);
+    };
+    if (snap_bits_ == 0) {
+        recur(0, n);
+    } else {
+        // A window: token by token, as decode runs them, keeping the state after each token keep() may go back to.
+        // The layer's conv state and recurrent state are next to each other in state_ (alloc_caches()).
+        const size_t floats = (size_t) ssm_channels_ * 3u + (size_t) ssm_groups_ * 64u * 128u;
+        const size_t at = (size_t) (B.conv_state - state_);
+        size_t slot = 0;
+        for (int t = 0; t < n; ++t) {
+            recur(t, 1);
+            if (snap_bits_ >> t & 1u) save_snap(snap_ptr(snap_at_, slot++ * snap_stride_ + at), B.conv_state, floats);
+        }
+    }
     T.mark(19, st_);
     lin(B.gwo, gdp_out_, ao_, n);
     T.mark(20, st_);

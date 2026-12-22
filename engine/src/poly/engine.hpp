@@ -1215,6 +1215,8 @@ protected:
     /// Whether read() may take a prompt's calls through a layer together before the next layer.  Not where a call's
     /// layers keep rows of their own between them, or do not run in order.
     virtual bool reads_by_layer() const { return true; }
+    /// Whether window() may run its tokens as two overlapping halves (halves_, shift_rows()).
+    virtual bool window_halves() const { return true; }
     /// Whether this architecture supports whole-layer token-aggregated streaming MoE prefill (--moe-agg).
     virtual bool supports_moe_agg() const { return false; }
     /// Per-token scratch floats preserved from layer_head() to layer_tail() across Phase B (e.g. Qwen4 gr_inj_ffn_).

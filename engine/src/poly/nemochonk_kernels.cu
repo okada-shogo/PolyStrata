@@ -2762,16 +2762,19 @@ template <int FMT>
 void nemo_idx_select_rows_impl(const float* q_rows, const float* w_rows, const uint8_t* kc, size_t row_bytes,
                                float* score_ws, int32_t* sel_rows, int32_t* sel_n, int rows, int64_t base_pos,
                                int top_k, int dim, int heads, float wscale, int sel_stride, int score_stride,
-                               void* stream) {
-    if (rows == 1 && base_pos + 1 >= 256) {
-        const int nkeys = (int) (base_pos + 1);
+                               void* stream, bool spread) {
+    if ((rows == 1 || spread) && base_pos + 1 >= 256) {
+        const int nkeys = (int) (base_pos + rows);   // the last row's
         int blocks = (nkeys + 127) / 128;
         if (blocks < 1) blocks = 1;
         if (blocks > 64) blocks = 64;
-        idx_score_dec_kernel<FMT><<<dim3(blocks, 1), 256, 0, cs(stream)>>>(
+        idx_score_dec_kernel<FMT><<<dim3(blocks, rows), 256, 0, cs(stream)>>>(
             q_rows, w_rows, kc, row_bytes, score_ws, rows, base_pos, dim, heads, wscale, score_stride);
         ck("nemochonk_idx_score_dec");
-        idx_topk_row_kernel<<<1, 256, 0, cs(stream)>>>(score_ws, sel_rows, sel_n, nkeys, top_k);
+        for (int r = 0; r < rows; ++r)
+            idx_topk_row_kernel<<<1, 256, 0, cs(stream)>>>(score_ws + (size_t) r * score_stride,
+                                                           sel_rows + (size_t) r * sel_stride, sel_n + r,
+                                                           (int) (base_pos + r + 1), top_k);
         ck("nemochonk_idx_topk_row");
         return;
     }
@@ -2783,7 +2786,8 @@ void nemo_idx_select_rows_impl(const float* q_rows, const float* w_rows, const u
 
 void nemochonk_idx_select_rows(const float* q_rows, const float* w_rows, const void* k_cache, NemoKvFormat fmt,
                                float* score_ws, int32_t* sel_rows, int32_t* sel_n, int rows, int64_t base_pos, int top_k,
-                               int dim, int heads, float wscale, int sel_stride, int score_stride, void* stream) {
+                               int dim, int heads, float wscale, int sel_stride, int score_stride, void* stream,
+                               bool spread) {
     if (rows <= 0) return;
     if (base_pos < 0 || dim != 128 || heads <= 0 || heads > 4 || sel_stride < top_k || score_stride <= 0)
         throw std::invalid_argument("nemochonk_idx_select_rows: invalid geometry");
@@ -2791,13 +2795,13 @@ void nemochonk_idx_select_rows(const float* q_rows, const float* w_rows, const v
     const uint8_t* const kc = reinterpret_cast<const uint8_t*>(k_cache);
     if (fmt == NemoKvFormat::kQ8_0)
         nemo_idx_select_rows_impl<1>(q_rows, w_rows, kc, row_bytes, score_ws, sel_rows, sel_n, rows, base_pos, top_k,
-                                     dim, heads, wscale, sel_stride, score_stride, stream);
+                                     dim, heads, wscale, sel_stride, score_stride, stream, spread);
     else if (fmt == NemoKvFormat::kQ4_0)
         nemo_idx_select_rows_impl<2>(q_rows, w_rows, kc, row_bytes, score_ws, sel_rows, sel_n, rows, base_pos, top_k,
-                                     dim, heads, wscale, sel_stride, score_stride, stream);
+                                     dim, heads, wscale, sel_stride, score_stride, stream, spread);
     else
         nemo_idx_select_rows_impl<0>(q_rows, w_rows, kc, row_bytes, score_ws, sel_rows, sel_n, rows, base_pos, top_k,
-                                     dim, heads, wscale, sel_stride, score_stride, stream);
+                                     dim, heads, wscale, sel_stride, score_stride, stream, spread);
 }
 
 __global__ void copy_host_to_dev_kernel(float* __restrict__ d, const float* __restrict__ h, int64_t n) {

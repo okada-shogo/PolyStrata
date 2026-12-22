@@ -49,6 +49,17 @@ matrices are Q8_0/F32; `token_embd.weight` and `output.weight` are Q8_0 `[3072, 
 
 Top level: `token_embd.weight`, `output.weight`, `output_norm.weight`, `hc_head_read.weight`.
 
+## Prompt-lookup drafting (experimental, off by default)
+
+`--window N` (2 to 8, try 4) lets the engine check up to N - 1 guessed tokens in one pass. The guesses are copied from
+an earlier repeat of the same text (`--lookup`, on by default at 3 tokens), so it can help code edits and quoted text and
+does little for new prose. Without `--window`, NemoChonk writes one token at a time as before.
+
+* VRAM: each guess keeps a copy of the recurrent state, about 30 MiB a card, so about 91 MiB a card with `--window 4`.
+* A window runs its tokens through a layer together, never in two halves (`window_halves()`).
+* Batched arithmetic can round differently from one token at a time, so greedy answers can differ at near ties.
+* Not yet built with CUDA or run with the model.
+
 ## Wired
 
 * `engine/include/strata/poly/nemochonk_model.hpp`: header-only metadata + tensor-inventory validator; checks all
