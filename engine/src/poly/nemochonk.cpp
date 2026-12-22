@@ -378,7 +378,9 @@ void Nemochonk::alloc_caches() {
     if (!sel_) sel_ = (int32_t*) dmalloc((size_t) std::max(1, rows_) * (size_t) sel_stride_ * sizeof(int32_t), "scratch");
     if (!sel_n_) sel_n_ = (int32_t*) dmalloc((size_t) std::max(1, rows_) * sizeof(int32_t), "scratch");
     if (!idx_score_) {
-        idx_ws_cap_ = std::max<size_t>(size_t(1) << 20, (size_t) std::max(1, opt_.max_context));
+        // 64 MiB of scores: a prompt batch is scored rows_per_call = cap / context at a time, one block a row, so a
+        // small cap leaves most of the card idle at long context (1M floats was 5 rows a call at 200K).
+        idx_ws_cap_ = std::max<size_t>(size_t(1) << 24, (size_t) std::max(1, opt_.max_context));
         idx_score_ = (float*) dmalloc(idx_ws_cap_ * sizeof(float), "indexer scores");
     }
     if (!attn_split_) attn_split_ = (float*) dmalloc((size_t) 64 * 16 * 258 * sizeof(float), "attention splits");
